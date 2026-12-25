@@ -2497,11 +2497,19 @@ async fn folder_share_round_trip() {
         .await
         .text();
     assert!(t.contains("203.0.113.9") && t.contains(">AT<"), "{t}");
+    // Both the details and the list can copy the link again.
+    let copy = format!("data-copy=\"share-link-{id}\"");
+    let link = format!("/s/{id}\"");
+    assert!(t.contains(&copy) && t.contains(&link), "{t}");
     let t = e
         .get_h("/.cc/shares", &[("cookie", &admin.cookie)])
         .await
         .text();
     assert!(t.contains("Medien/Urlaub Gardasee"), "{t}");
+    assert!(
+        t.contains(&copy) && t.contains(&link) && t.contains("/.cc/assets/copy.js"),
+        "{t}"
+    );
 
     // Revoked: the link says so, the cookie is dead.
     let r = e
@@ -2512,6 +2520,12 @@ async fn folder_share_round_trip() {
         )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
+    // A dead link isn't offered for copying.
+    for page in ["/.cc/shares".to_string(), format!("/.cc/shares/{id}")] {
+        let t = e.get_h(&page, &[("cookie", &admin.cookie)]).await.text();
+        assert!(t.contains("Medien/Urlaub Gardasee"), "{t}");
+        assert!(!t.contains(&copy), "{page}\n{t}");
+    }
     let r = e.get_h(&format!("/s/{id}/"), &c).await;
     assert_eq!(r.status, StatusCode::GONE);
     assert!(
@@ -3516,6 +3530,8 @@ async fn folder_picker_json_and_the_ops_controls() {
         r#"data-js="keys-help""#,
         "/.cc/assets/ops.js",
         "/.cc/assets/keys.js",
+        // The folders along the path, for the script that scrolls to the current one.
+        r#"<ul class="tree__children" data-js="tree-level">"#,
     ] {
         assert!(t.contains(part), "{part}\n{t}");
     }
@@ -4132,13 +4148,16 @@ async fn alerts_fire_once_resolve_and_show_on_the_alerts_page() {
 
     // The pool is whole again, the disk was replaced.
     let mut ok = Snapshot::empty(t0 + 120);
-    ok.pools = Probe::Ok(
-        health::zpool::parse(
-            &fixture("zpool-status-raidz1.json"),
-            &fixture("zpool-list.json"),
-        )
-        .unwrap(),
-    );
+    let mut pools = health::zpool::parse(
+        &fixture("zpool-status-raidz1.json"),
+        &fixture("zpool-list.json"),
+    )
+    .unwrap();
+    // The fixture's scrub has a fixed date; a recent one, or it counts as overdue.
+    for scan in pools.iter_mut().filter_map(|p| p.scan.as_mut()) {
+        scan.end = Some(t0 - 86_400);
+    }
+    ok.pools = Probe::Ok(pools);
     ok.smart = SmartFile::Ok {
         collected: t0 + 100,
     };
@@ -4168,6 +4187,8 @@ async fn alerts_fire_once_resolve_and_show_on_the_alerts_page() {
         "{t}"
     );
     assert!(t.contains("No channel is set up"), "{t}");
+    // Its alert cards use the dashboard's styles.
+    assert!(t.contains("/.cc/assets/dashboard.css"), "{t}");
     // An hourly reading was kept for the charts.
     let h: Vec<(i64, health::history::Sample)> = e.state.db.history(0).unwrap();
     assert_eq!(h.len(), 1);

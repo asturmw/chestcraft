@@ -130,6 +130,8 @@ pub struct ShareRow {
     pub counts: String,
     pub owner: Option<String>,
     pub detail_href: String,
+    /// The share's id and its link, to copy it again; none once it can't open any more.
+    pub link: Option<(String, String)>,
 }
 
 pub struct SharesView {
@@ -140,7 +142,31 @@ pub struct SharesView {
     pub rows: Vec<ShareRow>,
 }
 
+/// A share's link in a read-only field, with the button that copies it (`copy.js`; hidden
+/// without script). `hidden`: the button alone, the field shows only when the browser
+/// refuses the clipboard and the link has to be copied by hand.
+fn copy_link(ctx: &Ctx, id: &str, link: &str, hidden: bool) -> Markup {
+    let field = format!("share-link-{id}");
+    let (copy, copied) = (
+        ctx.t("share_created.copy_link"),
+        ctx.t("share_dialog.copied_link"),
+    );
+    html! {
+        input class="field__input" id=(field) type="text" readonly value=(link) hidden[hidden]
+            spellcheck="false" autocomplete="off" aria-label=(ctx.t("share_created.link"));
+        button class=(if hidden { "btn btn--icon btn--quiet share-copy" } else { "btn btn--quiet share-copy" })
+            type="button" data-js="copy" data-copy=(field) data-t-copied=(copied)
+            aria-label=[hidden.then_some(copy)] title=[hidden.then_some(copy)] hidden {
+            (icon("copy"))
+            @if !hidden { span class="btn__label" { (copy) } }
+        }
+    }
+}
+
 pub fn shares_list(ctx: &Ctx, v: &SharesView) -> Markup {
+    let mut ctx = ctx.clone();
+    ctx.scripts.push("copy.js");
+    let ctx = &ctx;
     let title = if v.all {
         ctx.t("shares.all_title")
     } else {
@@ -168,7 +194,7 @@ pub fn shares_list(ctx: &Ctx, v: &SharesView) -> Markup {
                             th scope="col" { (ctx.t("shares.col_status")) }
                             th scope="col" { (ctx.t("shares.col_last_opened")) }
                             th scope="col" { (ctx.t("shares.col_activity")) }
-                            th scope="col" { span class="visually-hidden" { (ctx.t("shares.col_actions")) } }
+                            th scope="col" { span class="vh" { (ctx.t("shares.col_actions")) } }
                         }
                     }
                     tbody {
@@ -182,7 +208,10 @@ pub fn shares_list(ctx: &Ctx, v: &SharesView) -> Markup {
                                 td class="share-row__status" { (r.status) }
                                 td { (r.last_opened) }
                                 td { (r.counts) }
-                                td { a href=(r.target_href) { (ctx.t("shares.open_target")) } }
+                                td class="share-row__actions" {
+                                    @if let Some((id, link)) = &r.link { (copy_link(ctx, id, link, true)) }
+                                    a href=(r.target_href) { (ctx.t("shares.open_target")) }
+                                }
                             }
                         }
                     }
@@ -554,7 +583,7 @@ pub struct DetailView {
 
 pub fn share_detail(ctx: &Ctx, v: &DetailView) -> Markup {
     let mut ctx = ctx.clone();
-    ctx.scripts.push("forms.js");
+    ctx.scripts.extend(["copy.js", "forms.js"]);
     let ctx = &ctx;
     let title = ctx.tf("share_detail.title", &[("name", &v.target)]);
     let action = format!("/.cc/shares/{}", v.id);
@@ -571,7 +600,14 @@ pub fn share_detail(ctx: &Ctx, v: &DetailView) -> Markup {
             }
             dl class="share-detail" data-state=(v.status_code) {
                 dt { (ctx.t("shares.col_target")) } dd { a href=(v.target_href) { (v.target) } }
-                dt { (ctx.t("share_created.link")) } dd { code { (v.link) } }
+                dt { (ctx.t("share_created.link")) }
+                dd {
+                    @if v.editable {
+                        div class="field__control share-detail__link" { (copy_link(ctx, &v.id, &v.link, false)) }
+                    } @else {
+                        code { (v.link) }
+                    }
+                }
                 dt { (ctx.t("shares.col_owner")) } dd { (v.owner) }
                 dt { (ctx.t("shares.col_status")) } dd { (v.status) }
                 dt { (ctx.t("shares.col_mode")) } dd { (v.mode) }

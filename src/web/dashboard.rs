@@ -860,6 +860,13 @@ async fn alerts_data(st: &Shared, csrf: String, flash: Option<(bool, String)>) -
     }
 }
 
+/// The alerts page draws its active alerts like the dashboard does.
+fn alerts_ctx(ctx: Ctx) -> Ctx {
+    let mut ctx = ctx.admin_page(AdminPage::Alerts);
+    ctx.styles.push(super::assets::url("dashboard.css"));
+    ctx
+}
+
 pub async fn alerts_page(
     State(st): State<Shared>,
     Extension(principal): Extension<Principal>,
@@ -870,7 +877,7 @@ pub async fn alerts_page(
     let Some(cu) = current.as_deref().filter(|_| principal.is_admin()) else {
         return fail(&ctx, Fail::NotFound);
     };
-    let ctx = ctx.admin_page(AdminPage::Alerts);
+    let ctx = alerts_ctx(ctx);
     alerts_view(&ctx, &alerts_data(&st, cu.csrf.clone(), None).await).into_response()
 }
 
@@ -896,7 +903,7 @@ pub async fn alerts_submit(
     let Some(cu) = current.as_deref().filter(|_| principal.is_admin()) else {
         return fail(&ctx, Fail::NotFound);
     };
-    let ctx = ctx.admin_page(AdminPage::Alerts);
+    let ctx = alerts_ctx(ctx);
     if !csrf_ok(&headers, &st, cu, &form.csrf) {
         return forbidden(&ctx);
     }

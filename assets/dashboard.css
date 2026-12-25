@@ -1,5 +1,5 @@
 /* chestcraft — admin dashboard, provisional (not from the design session): the dashboard
-   and its charts until the design delivers that screen. Linked by the dashboard page only.
+   and its charts until the design delivers that screen. Linked by the dashboard and the alerts page.
    Every color comes from the skin's tokens, so each skin, theme and glass mode draws the
    charts in its own palette:
      --chart-a     the main series: the skin's accent hue at a fixed lightness per theme
@@ -66,7 +66,7 @@
   box-shadow: inset 3px 0 0 var(--sev);
 }
 .alert[data-severity="warning"] { --sev: var(--warn); }
-.alert[data-severity="info"] { --sev: var(--chart-b); }
+.alert[data-severity="info"] { --sev: var(--chart-b, var(--text-muted)); }
 .alert__severity { font-weight: 700; color: var(--sev); font-size: var(--fs-sm); }
 .alert__title { font-weight: 600; }
 .alert__since { margin-left: auto; font-size: var(--fs-xs); color: var(--text-muted); }

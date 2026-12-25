@@ -154,6 +154,15 @@
     if (img.complete && img.naturalWidth === 0) thumbFailed(img);
   }
 
+  // A long level of the sidebar's folder tree scrolls in itself: start at the current folder.
+  for (const level of document.querySelectorAll('[data-js="tree-level"]')) {
+    const here = level.scrollHeight > level.clientHeight && level.querySelector('[aria-current="page"]');
+    if (here) {
+      const gap = here.getBoundingClientRect().top - level.getBoundingClientRect().top;
+      level.scrollTop = gap - (level.clientHeight - here.offsetHeight) / 2;
+    }
+  }
+
   // Below 1024 px the sidebar is a drawer: the app bar's menu button opens it; Escape, a
   // click outside it or the button again close it.
   const navBtn = document.querySelector('[data-js="nav-toggle"]');

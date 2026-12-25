@@ -684,3 +684,67 @@ a.menu__item { text-decoration: none; }
 .volume-list__name { display: flex; align-items: center; gap: 8px; font-weight: 600; }
 .volume-list__name .icon { width: 20px; height: 20px; color: var(--text-muted); }
 .volume-list__free { font-size: var(--fs-sm); color: var(--text-muted); }
+
+/* Denser file list from 1024 px (review Q5, Q33) until the design delivers it: 36 px rows,
+   28 px icons and thumbnails, the folder title at about half its size with the summary
+   beside it. Classic is denser already; touch devices keep their skin's rows. */
+@media (min-width: 1024px) {
+  :root:not([data-skin="classic"]) { --fs-xl: 1.5rem; }
+  .panel h2 { font-size: 1.125rem; }
+  :root:not([data-skin="classic"]) .browser { padding-top: 18px; }
+  :root:not([data-skin="classic"]) .browser__head { margin-bottom: 12px; }
+  :root:not([data-skin="classic"]) .browser__heading {
+    flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: 2px 12px;
+  }
+}
+@media (min-width: 1024px) and (not (pointer: coarse)) {
+  :root:not([data-skin="classic"]) { --row-h: 36px; }
+  :root:not([data-skin="classic"]) .browser:not([data-view="grid"]) .files :is(.ficon, .thumb) { width: 28px; height: 28px; }
+  :root:not([data-skin="classic"]) .browser:not([data-view="grid"]) .files .ficon .icon { width: 18px; height: 18px; }
+  :root:not([data-skin="classic"]) .browser:not([data-view="grid"]) .files__icon { width: 46px; }
+  .browser:not([data-view="grid"]) .files__menu .btn--icon { width: 32px; min-height: 32px; }
+}
+
+/* The name's link is as wide as its text: a click on the name opens, one beside it selects
+   the row (browser.js). The "shared" badge fits next to it. */
+.browser:not([data-view="grid"]) .files__link { display: -webkit-inline-box; max-width: 100%; vertical-align: middle; }
+@media (min-width: 720px) {
+  .browser:not([data-view="grid"]) .files__name:has(> .sharebadge) .files__link { max-width: calc(100% - 7rem); }
+}
+.files__row { cursor: default; }
+
+/* Status bar. Idle it repeats the count and names the shortcut key: it ends the list instead
+   of floating over it. With a selection it floats, opaque where the skin doesn't blur the
+   rows under it, on one row at every width (review Q22): below 1440 px Copy and Rename are
+   in "More". */
+.status[data-state="idle"] { position: static; }
+:root:not([data-glass="clear"], [data-skin="sleek"]) .status[data-state="select"] {
+  background: linear-gradient(var(--bar-bg), var(--bar-bg)), var(--surface);
+}
+@media (min-width: 720px) {
+  .status__delete { margin-inline-start: 12px; }
+}
+@media (min-width: 1024px) and (max-width: 1439px) {
+  .status__actions { flex-wrap: nowrap; }
+  .status__overflow { display: none; }
+  .status__more { display: inline-flex; }
+}
+
+/* The folders along the current path, in every skin (review Q15). A long level scrolls in
+   itself, so shares and trash stay in reach; app.js scrolls the current folder into view. */
+@media (min-width: 1024px) {
+  :root .tree__children { display: block; }
+  :root:not([data-skin="classic"]) .tree__children .tree__link { min-height: 32px; font-size: var(--fs-sm); }
+  .tree__children .tree__link { overflow-wrap: anywhere; }
+  .tree__children .tree__link .icon { flex: none; }
+  .tree > .tree__item > .tree__children { max-height: 32vh; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+}
+
+/* Copying a share's link again: the row's button on the shares page, the field with its
+   button in the details. */
+.share-row__actions { white-space: nowrap; }
+.panel .share-row__actions > * { vertical-align: middle; }
+.panel .share-row__actions .share-copy { width: 32px; min-height: 32px; margin-inline-end: 6px; }
+.share-copy[data-state="copied"] { color: var(--ok); }
+.panel .share-detail__link { max-width: 36rem; }
+.share-detail__link .share-copy { flex: none; margin-right: 4px; min-height: 36px; --btn-px: 10px; }

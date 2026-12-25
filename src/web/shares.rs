@@ -245,6 +245,8 @@ pub async fn list(
                         .unwrap_or_else(|| s.owner.clone())
                 }),
                 detail_href: format!("/.cc/shares/{}", s.id),
+                link: (!matches!(status, Status::Revoked | Status::Expired))
+                    .then(|| (s.id.clone(), link_of(&st, s))),
             }
         })
         .collect();

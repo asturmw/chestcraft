@@ -458,14 +458,26 @@ public write, shares from the UI), and the next UI slices as the design delivers
   Landing (2026-11-15, owner: the white bars look out of place): libraries as cards
   (drive icon, name, the design's `.bar` SVG as in the sidebar instead of a native
   `<meter>`, free space); provisional in `provisional.css` until the design delivers the landing.
+- UI look 2 (2026-12-25, owner's review of the running UI; nothing new on `design` since
+  2026-11-07, so Q5, Q15, Q22 and Q33 are overrides in `provisional.css` until the design
+  delivers them). Clicks: a click on a file's or folder's name opens it, a click anywhere
+  else on the row selects it (replaces "name selects, double click opens" of 2026-11-09/10);
+  a double click on the row still opens, Shift+click on a name selects the range, Ctrl/⌘ and
+  the middle button stay the browser's; touch unchanged. The name's link is only as wide as
+  its text. From 1024 px: 36 px rows (not on `pointer: coarse`; Classic keeps 32), 28 px
+  icons, small titles with the summary beside them. The idle status bar ends the list
+  instead of floating; with a selection it is opaque and one row (below 1440 px Copy and
+  Rename in "More", Delete last). The folder tree along the path shows in every skin
+  (`data-js="tree-level"`, a long level scrolls in itself, `app.js` scrolls to the current
+  folder). My shares and the share details copy the link again (`copy.js`,
+  `data-t-copied`; not once revoked, in the list also not once expired). The alerts page links `dashboard.css`.
 - Open: For the design session (not in its NOTES yet): the dashboard screen (provisional
   `dashboard.css`, activity charts), the app bar's look switches, tablet nav (the `appbar__menu`
   drawer, provisional now), the account menu, the upload split button (provisional), an
   `i-arrow-down` icon for descending sort,
   `a.menu__item` (links in menus), dialogs, upload tray, banners, pager, grid view (provisional now),
   the share dialog and the disabled Share's hint (provisional), the rename/picker/clash/shortcut
-  dialogs; at 1280 px the selection bar wraps to two rows while Rename shows (one item
-  selected). The dashboard/alerts, volumes/API-token, accounts/agents, audit and
+  dialogs. The dashboard/alerts, volumes/API-token, accounts/agents, audit and
   account-access markup is provisional until the design session delivers those screens; the
   agents part (Addendum 2 "UI") needs a note in its handoff.
 

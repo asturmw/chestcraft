@@ -144,8 +144,8 @@
     const link = r.querySelector('[data-js="row-link"]');
     let pointer = 'mouse';
     r.addEventListener('pointerdown', (e) => { pointer = e.pointerType; });
-    // A click on the row outside its links and buttons toggles it; a double click opens it
-    // (its second click doesn't toggle back). A tap opens it, unless in select mode.
+    // A click on the row beside its name and buttons selects it; a double click there opens
+    // it (its second click doesn't toggle back). A tap opens it, unless in select mode.
     r.addEventListener('click', (e) => {
       if (held) { held = false; e.preventDefault(); return; }
       if (e.target.closest('a, button, input, label')) return;
@@ -154,32 +154,23 @@
       toggle(r, e.shiftKey);
     });
     r.addEventListener('dblclick', (e) => {
-      if (!link || pointer === 'touch' || e.target.closest('button, input, label')) return;
+      if (!link || pointer === 'touch' || e.target.closest('a, button, input, label')) return;
       e.preventDefault();
       location.href = link.href;
     });
-    // A name (file or folder) selects its row like a click on the row; a double click opens
-    // it. Taps still open (phones select from the row menu or by holding), except in select
-    // mode, where they toggle; Enter and the keyboard maps open too (their clicks have no
-    // pointer); Ctrl/⌘/Alt clicks and the middle button stay the browser's. Firefox gives
-    // the click that Enter fires on a link `detail` 1 like a mouse click, so the link
-    // remembers the key. The click that ends a hold is the row's (above).
+    // The name (file or folder) is a plain link: a click opens it, also while other rows are
+    // selected. Two exceptions: Shift+click selects the range up to its row, and in select
+    // mode a tap toggles the row. The keyboard always opens: Firefox gives the click that
+    // Enter fires on a link `detail` 1 like a mouse click, so a key press counts as the
+    // last pointer. The click that ends a hold is the row's (above).
     if (link) {
-      let viaKey = false;
-      link.addEventListener('keydown', (e) => { viaKey = e.key === 'Enter'; });
-      link.addEventListener('pointerdown', () => { viaKey = false; });
+      link.addEventListener('keydown', () => { pointer = 'key'; });
       link.addEventListener('click', (e) => {
-        const key = viaKey;
-        viaKey = false;
-        if (held || key || e.detail === 0 || e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey) return;
-        if (pointer === 'touch') {
-          if (!selecting()) return;
-          e.preventDefault();
-          toggle(r);
-          return;
-        }
+        if (held || e.detail === 0 || e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey) return;
+        const range = pointer !== 'touch' && pointer !== 'key' && e.shiftKey;
+        if (!range && !(pointer === 'touch' && selecting())) return;
         e.preventDefault();
-        if (e.detail === 1) toggle(r, e.shiftKey);
+        toggle(r, range);
       });
     }
   }

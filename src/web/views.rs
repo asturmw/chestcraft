@@ -629,7 +629,7 @@ fn tree(nodes: &[TreeNode]) -> Markup {
                     }
                 }
                 @if !n.children.is_empty() {
-                    ul class="tree__children" { (tree(&n.children)) }
+                    ul class="tree__children" data-js="tree-level" { (tree(&n.children)) }
                 }
             }
         }
@@ -1552,12 +1552,6 @@ pub fn listing(ctx: &Ctx, v: &ListingView) -> Markup {
                                 span class="btn__label" { (ctx.t("browser.share")) }
                             }
                         }
-                        @if v.can_delete {
-                            button class="btn btn--danger" type="button" data-js="delete" {
-                                (icon("trash"))
-                                span class="btn__label" { (ctx.t("browser.delete")) }
-                            }
-                        }
                         @if v.ops_vol.is_some() {
                             button class="btn status__more" type="button" aria-haspopup="menu" popovertarget="sel-more" {
                                 (icon("more"))
@@ -1574,6 +1568,13 @@ pub fn listing(ctx: &Ctx, v: &ListingView) -> Markup {
                                         span class="menu__text" { span class="menu__label" { (ctx.t("browser.rename")) } }
                                     }
                                 }
+                            }
+                        }
+                        // Last and set apart (review Q22).
+                        @if v.can_delete {
+                            button class="btn btn--danger status__delete" type="button" data-js="delete" {
+                                (icon("trash"))
+                                span class="btn__label" { (ctx.t("browser.delete")) }
                             }
                         }
                     }
@@ -1953,7 +1954,7 @@ pub fn trash(ctx: &Ctx, v: &TrashView) -> Markup {
                                 @if v.admin { th scope="col" { (ctx.t("trash.col_by")) } }
                                 th scope="col" { (ctx.t("trash.col_size")) }
                                 th scope="col" { (ctx.t("trash.col_until")) }
-                                th scope="col" { span class="visually-hidden" { (ctx.t("trash.col_actions")) } }
+                                th scope="col" { span class="vh" { (ctx.t("trash.col_actions")) } }
                             }
                         }
                         tbody {
