@@ -716,9 +716,13 @@ a.menu__item { text-decoration: none; }
 /* Status bar. Idle it repeats the count and names the shortcut key: it ends the list instead
    of floating over it. With a selection it floats, opaque where the skin doesn't blur the
    rows under it, on one row at every width (review Q22): below 1440 px Copy and Rename are
-   in "More". */
-.status[data-state="idle"] { position: static; }
-:root:not([data-glass="clear"], [data-skin="sleek"]) .status[data-state="select"] {
+   in "More". Relative, not static: the blur of clear glass and Sleek is a ::before that has
+   to stay inside the bar. */
+.status[data-state="idle"] { position: relative; bottom: auto; }
+/* Gaming in clear glass gets the fill too: its panel's cut corners (clip-path) keep a blur
+   from hiding the rows under a bar. */
+:root:not([data-glass="clear"], [data-skin="sleek"]) .status[data-state="select"],
+[data-skin="gaming"][data-glass="clear"] .status[data-state="select"] {
   background: linear-gradient(var(--bar-bg), var(--bar-bg)), var(--surface);
 }
 @media (min-width: 720px) {
