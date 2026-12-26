@@ -486,8 +486,9 @@ public write, shares from the UI), and the next UI slices as the design delivers
   assets, `?du=each` (one streamed answer for all folder sizes, subtotals kept), JPEGs
   shrunk while decoding (`fs/thumbs/jpeg.rs`), and the health monitor reading its slow parts
   every five minutes unless somebody looks (`health/storage.rs`, `Monitor::watch`;
-  snapshots only when `snapshots_changed` moved; on the NAS about 210 → 13 ms of CPU per idle
-  minute, calculated from the commands' times there, to be checked after a deploy). Slowest
+  snapshots only when `snapshots_changed` moved; on staging since 2026-12-26: 14 ms of CPU
+  per idle minute over ten minutes, about 232 before; each snapshot listing, at least one an
+  hour, adds about 180 ms). Slowest
   part left for huge folders: the browser itself, about a second for 2,000 rows (table
   layout and one `<svg><use>` per icon). Rows as flex/grid with `content-visibility: auto`
   halved that in a trial; it changes the design's table, so it is a request for the design
