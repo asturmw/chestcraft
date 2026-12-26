@@ -150,6 +150,8 @@ mod tests {
                     size: 0,
                     mtime: 0,
                     mtime_nsec: 0,
+                    ctime: 0,
+                    ctime_nsec: 0,
                     ino: 0,
                     dev: 0,
                 },

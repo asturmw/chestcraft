@@ -13,9 +13,10 @@ use redb::{
     Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const META: TableDefinition<&str, &str> = TableDefinition::new("meta");
 const USERS: TableDefinition<&str, &[u8]> = TableDefinition::new("users");
@@ -42,6 +43,8 @@ const AGENT_TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("agent_t
 
 pub const SCHEMA_VERSION: &str = "1";
 pub const FILE_NAME: &str = "state.redb";
+/// Pages of the file kept in memory at most (redb's own default is 1 GiB).
+const CACHE_BYTES: usize = 16 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -543,6 +546,21 @@ pub struct Db {
     db: Database,
     /// Last audit key handed out; keys are unique, increasing nanoseconds.
     audit_seq: AtomicU64,
+    /// Write transactions so far: what [`Known`] holds is valid for one value of it.
+    writes: AtomicU64,
+    known: Mutex<Known>,
+}
+
+/// Records that nearly every request asks for, as they were read last. Any write to the
+/// database, whatever it changed, drops them all: a blocked account, a changed role or an
+/// ended session takes effect with the next request.
+#[derive(Default)]
+struct Known {
+    /// The value of `Db::writes` before these were read.
+    writes: u64,
+    /// By session id hash.
+    signed_in: HashMap<String, Arc<(Session, User)>>,
+    shares: Option<Arc<Vec<Share>>>,
 }
 
 fn now_nanos() -> u64 {
@@ -552,7 +570,9 @@ fn now_nanos() -> u64 {
 impl Db {
     /// Open or create the database, creating tables and checking the schema version.
     pub fn open(path: &Path) -> Result<Db> {
-        let db = Database::create(path)?;
+        let db = Database::builder()
+            .set_cache_size(CACHE_BYTES)
+            .create(path)?;
         let tx = db.begin_write()?;
         {
             tx.open_table(USERS)?;
@@ -590,7 +610,39 @@ impl Db {
         Ok(Db {
             db,
             audit_seq: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+            known: Mutex::default(),
         })
+    }
+
+    /// Every write ends here, so that nothing read before it is used after it. (After a
+    /// failed commit nobody knows what the file holds: that counts as a write too.)
+    fn commit(&self, tx: redb::WriteTransaction) -> Result<()> {
+        let done = tx.commit();
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Ok(done?)
+    }
+
+    /// The number of writes, to be read before the database, and what is known at that
+    /// point.
+    fn known(&self) -> (u64, MutexGuard<'_, Known>) {
+        let writes = self.writes.load(Ordering::SeqCst);
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        if known.writes < writes {
+            *known = Known {
+                writes,
+                ..Known::default()
+            };
+        }
+        (writes, known)
+    }
+
+    /// Remember something read after `writes` was; not if there was a write since.
+    fn remember(&self, writes: u64, f: impl FnOnce(&mut Known)) {
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        if known.writes == writes {
+            f(&mut known);
+        }
     }
 
     fn get_json<T: DeserializeOwned>(
@@ -619,7 +671,7 @@ impl Db {
             tx.set_durability(Durability::None)?;
         }
         tx.open_table(table)?.insert(key, bytes.as_slice())?;
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(())
     }
 
@@ -649,7 +701,7 @@ impl Db {
             tx.set_durability(Durability::None)?;
         }
         tx.open_table(table)?.remove(key)?;
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(())
     }
 
@@ -681,7 +733,7 @@ impl Db {
                 true
             }
         };
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(inserted)
     }
 
@@ -705,7 +757,7 @@ impl Db {
                 None => None,
             }
         };
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(updated)
     }
 
@@ -802,6 +854,33 @@ impl Db {
         self.get_json(SESSIONS, id_hash)
     }
 
+    /// The session under this hash and its account, if they were read since the last write.
+    /// Never blocks on the disk; None says nothing about the session (see
+    /// [`Self::signed_in`]).
+    pub fn signed_in_known(&self, id_hash: &str) -> Option<Arc<(Session, User)>> {
+        self.known().1.signed_in.get(id_hash).cloned()
+    }
+
+    /// The session under this hash and its account.
+    pub fn signed_in(&self, id_hash: &str) -> Result<Option<Arc<(Session, User)>>> {
+        let (writes, known) = self.known();
+        if let Some(s) = known.signed_in.get(id_hash) {
+            return Ok(Some(s.clone()));
+        }
+        drop(known);
+        let Some(session) = self.session(id_hash)? else {
+            return Ok(None);
+        };
+        let Some(user) = self.user(&session.user)? else {
+            return Ok(None);
+        };
+        let found = Arc::new((session, user));
+        self.remember(writes, |k| {
+            k.signed_in.insert(id_hash.to_string(), found.clone());
+        });
+        Ok(Some(found))
+    }
+
     /// `durable = false` for bookkeeping like `last_seen`, which may be lost in a crash.
     pub fn put_session(&self, id_hash: &str, session: &Session, durable: bool) -> Result<()> {
         self.put_json(SESSIONS, id_hash, session, durable)
@@ -853,7 +932,7 @@ impl Db {
                 keep
             })?;
         }
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(removed)
     }
 
@@ -1009,7 +1088,7 @@ impl Db {
         let value = now.to_string();
         let tx = self.db.begin_write()?;
         tx.open_table(META)?.insert("heartbeat", value.as_str())?;
-        tx.commit()?;
+        self.commit(tx)?;
         let tx = self.db.begin_read()?;
         let t = tx.open_table(META)?;
         match t.get("heartbeat")? {
@@ -1048,6 +1127,18 @@ impl Db {
         self.all_json(SHARES)
     }
 
+    /// All shares, read again only after a write: every page counts and marks them.
+    pub fn shares_now(&self) -> Result<Arc<Vec<Share>>> {
+        let (writes, known) = self.known();
+        if let Some(s) = &known.shares {
+            return Ok(s.clone());
+        }
+        drop(known);
+        let shares = Arc::new(self.shares()?);
+        self.remember(writes, |k| k.shares = Some(shares.clone()));
+        Ok(shares)
+    }
+
     /// Change one share in a single transaction; returns the new record. `durable = false`
     /// for counters.
     pub fn update_share(
@@ -1075,7 +1166,7 @@ impl Db {
                 None => None,
             }
         };
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(updated)
     }
 
@@ -1098,7 +1189,7 @@ impl Db {
                 changed += 1;
             }
         }
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(changed)
     }
 
@@ -1108,7 +1199,7 @@ impl Db {
         let tx = self.db.begin_write()?;
         tx.open_table(SHARE_LOG)?
             .insert((id, key), bytes.as_slice())?;
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(())
     }
 
@@ -1149,7 +1240,7 @@ impl Db {
                 t.insert(hash, serde_json::to_vec(&s)?.as_slice())?;
             }
         }
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(())
     }
 
@@ -1167,7 +1258,7 @@ impl Db {
                 k
             })?;
         }
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(removed)
     }
 
@@ -1212,7 +1303,7 @@ impl Db {
         let key = self.next_log_key();
         let tx = self.db.begin_write()?;
         tx.open_table(AUDIT)?.insert(key, bytes.as_slice())?;
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(())
     }
 
@@ -1279,7 +1370,7 @@ impl Db {
                 t.insert(key, serde_json::to_vec(entry)?.as_slice())?;
             }
         }
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(())
     }
 
@@ -1289,7 +1380,7 @@ impl Db {
         let key = self.next_log_key();
         let tx = self.db.begin_write()?;
         tx.open_table(ALERT_LOG)?.insert(key, bytes.as_slice())?;
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(())
     }
 
@@ -1315,7 +1406,7 @@ impl Db {
             let mut t = tx.open_table(HISTORY)?;
             t.retain(|k, _| k >= history_before.max(0) as u64)?;
         }
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(())
     }
 
@@ -1326,7 +1417,7 @@ impl Db {
         tx.set_durability(Durability::None)?;
         tx.open_table(HISTORY)?
             .insert(hour.max(0) as u64, bytes.as_slice())?;
-        tx.commit()?;
+        self.commit(tx)?;
         Ok(())
     }
 
@@ -1562,5 +1653,49 @@ mod tests {
             .map(|e| e.action)
             .collect();
         assert_eq!(recent, ["a4", "a3", "a2"]);
+    }
+
+    /// What is kept in memory for every request never outlives a write.
+    #[test]
+    fn known_records_end_with_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.redb")).unwrap();
+        db.put_user(&user("Robin")).unwrap();
+        let s = Session {
+            user: "robin".into(),
+            created: 1,
+            last_seen: 1,
+            csrf: "t".into(),
+            ip: "192.0.2.1".into(),
+            remote: false,
+        };
+        db.put_session("h", &s, true).unwrap();
+        assert!(db.signed_in_known("h").is_none());
+        assert_eq!(db.signed_in("h").unwrap().unwrap().1.name, "Robin");
+        assert!(db.signed_in_known("h").is_some());
+        assert!(db.signed_in("other").unwrap().is_none());
+
+        // Blocking the account shows at once.
+        db.update_user("robin", |u| u.disabled = true).unwrap();
+        assert!(db.signed_in_known("h").is_none());
+        assert!(db.signed_in("h").unwrap().unwrap().1.disabled);
+        db.delete_session("h").unwrap();
+        assert!(db.signed_in_known("h").is_none());
+        assert!(db.signed_in("h").unwrap().is_none());
+
+        // A record read before a write that ended meanwhile isn't kept.
+        let (writes, known) = db.known();
+        drop(known);
+        let old = Arc::new((s, user("Robin")));
+        db.heartbeat(5).unwrap();
+        db.remember(writes, |k| {
+            k.signed_in.insert("h".into(), old);
+        });
+        assert!(db.signed_in_known("h").is_none());
+
+        assert!(db.shares_now().unwrap().is_empty());
+        assert!(db.known().1.shares.is_some());
+        db.heartbeat(6).unwrap();
+        assert!(db.known().1.shares.is_none());
     }
 }

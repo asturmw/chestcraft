@@ -10,9 +10,10 @@
 //! [`walk`] is the walk itself, for other visitors (the name search, `web::search`).
 
 use crate::fs::path::RelPath;
+use crate::fs::sort::natural_cmp;
 use crate::fs::volume::{Meta, VolumeRoot};
-use crate::fs::zipstream::listed_names;
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+use crate::fs::zipstream::listed_name;
+use rustix::fs::{AtFlags, Dir, DirEntry, FileType, Mode, OFlags, openat, statat};
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
 
@@ -38,74 +39,147 @@ pub enum Step {
     Stop,
 }
 
-/// Walk `base` (a folder in `vol`) with the rules above, calling `f` for every regular
-/// file and folder: folders before their contents, each level in natural order (so the
+/// What a visitor says to a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    Yes,
+    /// Not interesting: the entry isn't looked up or reported (a folder is still entered).
+    No,
+    Stop,
+}
+
+/// Who a walk reports to.
+pub trait Visitor {
+    /// Every file and folder of a level by its name alone, in no particular order, before
+    /// anything else is read about it: a search of 100,000 names looks up only its hits.
+    fn wants(&mut self, _name: &str) -> Want {
+        Want::Yes
+    }
+
+    fn found(&mut self, f: &Found) -> Step;
+}
+
+impl<F: FnMut(&Found) -> Step> Visitor for F {
+    fn found(&mut self, f: &Found) -> Step {
+        self(f)
+    }
+}
+
+/// Walk `base` (a folder in `vol`) with the rules above, reporting every regular file and
+/// folder `v` wants: folders before their contents, each level in natural order (so the
 /// paths come in natural path order). A folder that can't be opened is left out with its
-/// contents. Returns false when `f` stopped the walk. The zip, the tree listing, folder
-/// sizes and the name search all walk this way.
+/// contents. Returns false when `v` stopped the walk. The tree listing and the name search
+/// walk this way.
 pub fn walk(
     vol: &VolumeRoot,
     base: &RelPath,
     include_hidden: bool,
     only: Option<&[String]>,
-    f: &mut dyn FnMut(&Found) -> Step,
+    v: &mut dyn Visitor,
 ) -> io::Result<bool> {
     let dirfd = vol.open_dir(base)?;
-    visit(&dirfd, "", include_hidden, only, f)
+    visit(&dirfd, &mut String::new(), include_hidden, only, v)
 }
 
+/// The type of a directory entry: from the entry itself where the file system says it, so
+/// most entries need no stat. None: gone again.
+fn kind_of(dirfd: &OwnedFd, ent: &DirEntry) -> Option<FileType> {
+    match ent.file_type() {
+        FileType::Unknown => statat(dirfd, ent.file_name(), AtFlags::SYMLINK_NOFOLLOW)
+            .ok()
+            .map(|st| FileType::from_raw_mode(st.st_mode as _)),
+        t => Some(t),
+    }
+}
+
+fn open_sub(dirfd: &OwnedFd, name: impl rustix::path::Arg) -> rustix::io::Result<OwnedFd> {
+    openat(
+        dirfd,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+/// `path` is where `dirfd` is, with a trailing slash (empty at the base); it is the same
+/// again afterwards.
 fn visit(
     dirfd: &OwnedFd,
-    prefix: &str,
+    path: &mut String,
     include_hidden: bool,
     only: Option<&[String]>,
-    f: &mut dyn FnMut(&Found) -> Step,
+    v: &mut dyn Visitor,
 ) -> io::Result<bool> {
-    for name in listed_names(dirfd, include_hidden, only)? {
-        let Ok(st) = statat(dirfd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) else {
+    struct Child {
+        name: String,
+        dir: bool,
+        wanted: bool,
+    }
+    let mut children = Vec::new();
+    let mut dir = Dir::read_from(dirfd)?;
+    while let Some(ent) = dir.read() {
+        let ent = ent?;
+        let Some(name) = listed_name(&ent, include_hidden, only) else {
             continue;
         };
-        let path = format!("{prefix}{name}");
-        match FileType::from_raw_mode(st.st_mode as _) {
-            FileType::Directory => {
-                let sub = match openat(
-                    dirfd,
-                    name.as_str(),
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                ) {
-                    Ok(fd) => fd,
-                    Err(e) => {
-                        tracing::warn!("tree: skipping folder {path}: {e}");
-                        continue;
-                    }
-                };
-                let found = Found {
-                    path: &path,
-                    name: &name,
-                    dir: true,
-                    meta: Meta::from_stat(&st),
-                };
-                if f(&found) == Step::Stop
-                    || !visit(&sub, &format!("{path}/"), include_hidden, None, f)?
-                {
-                    return Ok(false);
-                }
-            }
-            FileType::RegularFile => {
-                let found = Found {
-                    path: &path,
-                    name: &name,
-                    dir: false,
-                    meta: Meta::from_stat(&st),
-                };
-                if f(&found) == Step::Stop {
-                    return Ok(false);
-                }
-            }
-            _ => {}
+        let is_dir = match kind_of(dirfd, &ent) {
+            Some(FileType::Directory) => true,
+            Some(FileType::RegularFile) => false,
+            _ => continue,
+        };
+        let wanted = match v.wants(name) {
+            Want::Yes => true,
+            Want::No => false,
+            Want::Stop => return Ok(false),
+        };
+        if wanted || is_dir {
+            children.push(Child {
+                name: name.to_string(),
+                dir: is_dir,
+                wanted,
+            });
         }
     }
+    drop(dir);
+    children.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+
+    let base = path.len();
+    for c in &children {
+        path.truncate(base);
+        path.push_str(&c.name);
+        let sub = if c.dir {
+            match open_sub(dirfd, c.name.as_str()) {
+                Ok(fd) => Some(fd),
+                Err(e) => {
+                    tracing::warn!("tree: skipping folder {path}: {e}");
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        if c.wanted {
+            let Ok(st) = statat(dirfd, c.name.as_str(), AtFlags::SYMLINK_NOFOLLOW) else {
+                continue;
+            };
+            let found = Found {
+                path,
+                name: &c.name,
+                dir: c.dir,
+                meta: Meta::from_stat(&st),
+            };
+            if v.found(&found) == Step::Stop {
+                return Ok(false);
+            }
+        }
+        if let Some(sub) = sub {
+            path.push('/');
+            if !visit(&sub, path, include_hidden, None, v)? {
+                return Ok(false);
+            }
+        }
+    }
+    path.truncate(base);
     Ok(true)
 }
 
@@ -123,7 +197,7 @@ pub fn write_tree<W: Write>(
         base,
         spec.include_hidden,
         spec.only.as_deref(),
-        &mut |f| match line(&mut out, f.path, f.dir, &f.meta) {
+        &mut |f: &Found| match line(&mut out, f.path, f.dir, &f.meta) {
             Ok(()) => {
                 count += 1;
                 Step::Go
@@ -142,17 +216,14 @@ pub fn write_tree<W: Write>(
 }
 
 fn line<W: Write>(out: &mut W, path: &str, dir: bool, meta: &Meta) -> io::Result<()> {
-    let mtime = jiff::Timestamp::from_second(meta.mtime)
-        .map(|t| t.to_string())
-        .ok();
-    let v = serde_json::json!({
-        "path": path,
-        "dir": dir,
-        "size": if dir { 0 } else { meta.size },
-        "mtime": mtime,
-    });
-    serde_json::to_writer(&mut *out, &v)?;
-    out.write_all(b"\n")
+    out.write_all(b"{\"path\":")?;
+    serde_json::to_writer(&mut *out, path)?;
+    let size = if dir { 0 } else { meta.size };
+    write!(out, ",\"dir\":{dir},\"size\":{size},\"mtime\":")?;
+    match jiff::Timestamp::from_second(meta.mtime) {
+        Ok(t) => writeln!(out, "\"{t}\"}}"),
+        Err(_) => out.write_all(b"null}\n"),
+    }
 }
 
 /// What a folder holds, added up by [`usage`].
@@ -182,22 +253,57 @@ pub fn usage(
     limits: &UsageLimits,
 ) -> io::Result<Usage> {
     let mut u = Usage::default();
-    u.complete = walk(vol, base, include_hidden, None, &mut |f| {
+    u.complete = add_up(&vol.open_dir(base)?, include_hidden, limits, &mut u)?;
+    Ok(u)
+}
+
+/// Like `visit`, without names and order, which a sum doesn't need. False at the limits.
+fn add_up(
+    dirfd: &OwnedFd,
+    include_hidden: bool,
+    limits: &UsageLimits,
+    u: &mut Usage,
+) -> io::Result<bool> {
+    let mut subs = Vec::new();
+    let mut dir = Dir::read_from(dirfd)?;
+    while let Some(ent) = dir.read() {
+        let ent = ent?;
+        if listed_name(&ent, include_hidden, None).is_none() {
+            continue;
+        }
+        let kind = kind_of(dirfd, &ent);
+        if !matches!(kind, Some(FileType::Directory | FileType::RegularFile)) {
+            continue;
+        }
         let seen = u.files + u.dirs;
         if seen >= limits.max_entries
             || (seen.is_multiple_of(256) && std::time::Instant::now() >= limits.deadline)
         {
-            return Step::Stop;
+            return Ok(false);
         }
-        if f.dir {
+        if kind == Some(FileType::Directory) {
             u.dirs += 1;
-        } else {
+            subs.push(ent.file_name().to_owned());
+        } else if let Ok(st) = statat(dirfd, ent.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
             u.files += 1;
-            u.bytes += f.meta.size;
+            u.bytes += Meta::from_stat(&st).size;
         }
-        Step::Go
-    })?;
-    Ok(u)
+    }
+    drop(dir);
+    for name in subs {
+        match open_sub(dirfd, name.as_c_str()) {
+            Ok(sub) => {
+                if !add_up(&sub, include_hidden, limits, u)? {
+                    return Ok(false);
+                }
+            }
+            Err(e) => {
+                u.dirs -= 1;
+                tracing::warn!("folder size: skipping {name:?}: {e}");
+            }
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

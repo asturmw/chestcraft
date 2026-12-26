@@ -36,7 +36,7 @@ use crate::fs::filetype;
 use crate::fs::path::RelPath;
 use crate::fs::search::Matcher;
 use crate::fs::thumbs::Size;
-use crate::fs::tree::{self, Found, Step};
+use crate::fs::tree::{self, Found, Step, Want};
 use crate::fs::volume::VolumeRoot;
 use axum::body::Body;
 use axum::extract::{Extension, State};
@@ -318,6 +318,62 @@ struct Walk<'a, 'c> {
     deadline: Instant,
 }
 
+/// The walk through one library, reporting to the page.
+struct Visit<'a, 'b, 'c> {
+    walk: &'a Walk<'b, 'c>,
+    vol: &'a VolumeRoot,
+    out: &'a mut Sink,
+    o: &'a mut Outcome,
+    /// Entries seen so far, in all libraries.
+    seen: &'a mut u64,
+    gone: &'a mut bool,
+}
+
+impl tree::Visitor for Visit<'_, '_, '_> {
+    fn wants(&mut self, name: &str) -> Want {
+        *self.seen += 1;
+        if *self.seen >= MAX_ENTRIES {
+            self.o.end = End::Entries;
+            return Want::Stop;
+        }
+        if self.seen.is_multiple_of(64) {
+            if self.walk.ticket.stopped() {
+                self.o.end = End::Replaced;
+                return Want::Stop;
+            }
+            if Instant::now() >= self.walk.deadline {
+                self.o.end = End::Time;
+                return Want::Stop;
+            }
+            if !self.out.tick() {
+                *self.gone = true;
+                return Want::Stop;
+            }
+        }
+        if self.walk.matcher.matches(name) {
+            Want::Yes
+        } else {
+            Want::No
+        }
+    }
+
+    fn found(&mut self, f: &Found) -> Step {
+        if let Some(hit) = self.walk.hit(self.vol, f) {
+            if self.o.hits == MAX_HITS {
+                self.o.end = End::Full;
+                return Step::Stop;
+            }
+            self.o.hits += 1;
+            self.out.push(&search_views::row(&hit).into_string());
+        }
+        if !self.out.tick() {
+            *self.gone = true;
+            return Step::Stop;
+        }
+        Step::Go
+    }
+}
+
 impl Walk<'_, '_> {
     fn run(&self, vols: &[Arc<VolumeRoot>], out: &mut Sink) -> Outcome {
         let mut o = Outcome {
@@ -328,39 +384,15 @@ impl Walk<'_, '_> {
         let mut seen: u64 = 0;
         let mut gone = false;
         for vol in vols {
-            let walked = tree::walk(vol, &RelPath::root(), self.hidden, None, &mut |f| {
-                seen += 1;
-                if seen >= MAX_ENTRIES {
-                    o.end = End::Entries;
-                    return Step::Stop;
-                }
-                if seen.is_multiple_of(64) {
-                    if self.ticket.stopped() {
-                        o.end = End::Replaced;
-                        return Step::Stop;
-                    }
-                    if Instant::now() >= self.deadline {
-                        o.end = End::Time;
-                        return Step::Stop;
-                    }
-                }
-                if self.matcher.matches(f.name)
-                    && let Some(hit) = self.hit(vol, f)
-                {
-                    if o.hits == MAX_HITS {
-                        o.end = End::Full;
-                        return Step::Stop;
-                    }
-                    o.hits += 1;
-                    out.push(&search_views::row(&hit).into_string());
-                }
-                if !out.tick() {
-                    gone = true;
-                    return Step::Stop;
-                }
-                Step::Go
-            });
-            match walked {
+            let mut visit = Visit {
+                walk: self,
+                vol,
+                out: &mut *out,
+                o: &mut o,
+                seen: &mut seen,
+                gone: &mut gone,
+            };
+            match tree::walk(vol, &RelPath::root(), self.hidden, None, &mut visit) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(e) => {
@@ -390,7 +422,7 @@ impl Walk<'_, '_> {
             .chain(parent.components())
             .collect::<Vec<_>>()
             .join(" / ");
-        let date = ctx.date(f.meta.mtime);
+        let (date, modified, modified_iso) = ctx.row_times(f.meta.mtime);
         let (href, size, meta, ftype, thumb) = if f.dir {
             (format!("{url}/"), String::new(), date, "folder", None)
         } else {
@@ -414,8 +446,8 @@ impl Walk<'_, '_> {
             location_href,
             size,
             meta,
-            modified: ctx.datetime(f.meta.mtime),
-            modified_iso: ctx.iso_local(f.meta.mtime),
+            modified,
+            modified_iso,
         })
     }
 }

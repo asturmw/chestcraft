@@ -208,12 +208,13 @@ impl<'a> Ctx<'a> {
     /// Local time for a `<time datetime>` attribute: `2026-11-04T21:14`.
     pub fn iso_local(&self, unix: i64) -> String {
         jiff::Timestamp::from_second(unix)
-            .map(|ts| {
-                ts.to_zoned(self.tz.clone())
-                    .strftime("%Y-%m-%dT%H:%M")
-                    .to_string()
-            })
+            .map(|ts| crate::i18n::iso_minute(&ts.to_zoned(self.tz.clone())))
             .unwrap_or_default()
+    }
+
+    /// [`Self::date`], [`Self::datetime`] and [`Self::iso_local`] of one time.
+    pub fn row_times(&self, unix: i64) -> (String, String, String) {
+        self.i18n.row_times(self.lang, unix, self.tz)
     }
 
     pub fn code(&self) -> &str {
@@ -252,22 +253,31 @@ pub fn icon(id: &str) -> Markup {
 
 /// An icon with extra classes.
 pub fn icon_c(id: &str, extra: &str) -> Markup {
-    let class = if extra.is_empty() {
-        "icon".to_string()
-    } else {
-        format!("icon {extra}")
-    };
     // Ids are names from the sprite, never user input; anything else would need escaping.
+    let plain = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_ ".contains(&b))
+    };
     let id = if id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
         id
     } else {
         "file"
     };
-    html! {
-        svg class=(class) aria-hidden="true" {
-            (PreEscaped(format!(r#"<use href="{}#i-{id}"/>"#, *ICONS)))
-        }
+    debug_assert!(plain(extra), "{extra}");
+    // Written by hand: a long listing has thousands of these.
+    let icons = ICONS.as_str();
+    let mut svg = String::with_capacity(96 + extra.len() + icons.len() + id.len());
+    svg.push_str("<svg class=\"icon");
+    if !extra.is_empty() && plain(extra) {
+        svg.push(' ');
+        svg.push_str(extra);
     }
+    svg.push_str("\" aria-hidden=\"true\"><use href=\"");
+    svg.push_str(icons);
+    svg.push_str("#i-");
+    svg.push_str(id);
+    svg.push_str("\"/></svg>");
+    PreEscaped(svg)
 }
 
 /// The app's name with its mark: a link where `Ctx::brand_href` names a target.

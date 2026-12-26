@@ -88,7 +88,7 @@ pub async fn build(
         let shares = owner.map(|key| {
             let now = super::now();
             st.db
-                .shares()
+                .shares_now()
                 .unwrap_or_default()
                 .iter()
                 .filter(|s| {
@@ -110,17 +110,17 @@ pub async fn build(
 
 /// The folders in `dir`; the one named `rest[0]` opens with the next level.
 fn level(vol: &VolumeRoot, dir: &RelPath, href: &str, rest: &[&str], page: bool) -> Vec<TreeNode> {
-    let mut names = vol.subdirs(dir, LEVEL_CAP).unwrap_or_default();
+    let names = vol.subdirs(dir, LEVEL_CAP).unwrap_or_default();
     // The way to the current folder always shows, even past the cap or when hidden.
-    if !names.iter().any(|n| n == rest[0]) {
-        names.push(rest[0].to_string());
-    }
+    let missing = (!names.iter().any(|n| n == rest[0])).then_some(rest[0]);
     names
-        .into_iter()
+        .iter()
+        .map(String::as_str)
+        .chain(missing)
         .map(|name| {
-            let child_href = format!("{href}{}/", super::files::enc(&name));
+            let child_href = format!("{href}{}/", super::files::enc(name));
             let mut node = TreeNode {
-                label: name.clone(),
+                label: name.to_string(),
                 href: child_href.clone(),
                 tag: None,
                 current: None,
@@ -129,7 +129,7 @@ fn level(vol: &VolumeRoot, dir: &RelPath, href: &str, rest: &[&str], page: bool)
             if name == rest[0] {
                 let last = rest.len() == 1;
                 node.current = Some(if last && page { "page" } else { "location" });
-                if !last && let Ok(sub) = dir.join(&name) {
+                if !last && let Ok(sub) = dir.join(name) {
                     node.children = level(vol, &sub, &child_href, &rest[1..], page);
                 }
             }

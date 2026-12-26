@@ -8,11 +8,14 @@
 use crate::fs::path::{RelPath, is_internal_name};
 use crate::fs::sort::natural_cmp;
 use crate::fs::volume::{Meta, VolumeRoot};
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, openat, statat};
-use std::io::{self, Write};
+use rustix::fs::{AtFlags, Dir, DirEntry, FileType, Mode, OFlags, fstat, openat, statat};
+use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use zip::write::{SimpleFileOptions, StreamWriter};
 use zip::{CompressionMethod, DateTime, ZipWriter};
+
+/// Files are read in pieces of this size.
+const COPY_BUF: usize = 256 << 10;
 
 pub struct ZipSpec {
     pub include_hidden: bool,
@@ -64,16 +67,32 @@ pub fn write_zip<W: Write>(
     let dirfd = vol.open_dir(base)?;
     let mut zip = ZipWriter::new_stream(out);
     let mut count = 0;
-    walk(&mut zip, &dirfd, "", spec, true, &mut count)?;
+    let mut buf = vec![0; COPY_BUF];
+    walk(&mut zip, &dirfd, "", spec, true, &mut count, &mut buf)?;
     let mut inner = zip.finish().map_err(zip_err)?;
     inner.flush()?;
     Ok(count)
 }
 
-/// The names a download of `dirfd` covers, in natural order: never internal names,
-/// dot-names only with `include_hidden`, and only the `only` names when given (a selection
-/// at the top). Shared by the zip and the tree listing (`fs::tree`).
-pub fn listed_names(
+/// The name of a directory entry a download covers: never internal names, dot-names only
+/// with `include_hidden`, and only the `only` names when given (a selection at the top).
+/// Shared by the zip and the tree walks (`fs::tree`).
+pub fn listed_name<'a>(
+    ent: &'a DirEntry,
+    include_hidden: bool,
+    only: Option<&[String]>,
+) -> Option<&'a str> {
+    let bytes = ent.file_name().to_bytes();
+    if bytes == b"." || bytes == b".." || (!include_hidden && bytes.starts_with(b".")) {
+        return None;
+    }
+    let name = std::str::from_utf8(bytes).ok()?;
+    let chosen = only.is_none_or(|only| only.iter().any(|n| n == name));
+    (chosen && !is_internal_name(name)).then_some(name)
+}
+
+/// The names a download of `dirfd` covers, in natural order.
+fn listed_names(
     dirfd: &OwnedFd,
     include_hidden: bool,
     only: Option<&[String]>,
@@ -81,24 +100,22 @@ pub fn listed_names(
     let mut names = Vec::new();
     let mut dir = Dir::read_from(dirfd)?;
     while let Some(ent) = dir.read() {
-        let ent = ent?;
-        let bytes = ent.file_name().to_bytes();
-        if bytes == b"." || bytes == b".." {
-            continue;
-        }
-        let Ok(name) = std::str::from_utf8(bytes) else {
-            continue;
-        };
-        if is_internal_name(name) || (!include_hidden && name.starts_with('.')) {
-            continue;
-        }
-        if only.is_some_and(|only| !only.iter().any(|n| n == name)) {
-            continue;
-        }
-        names.push(name.to_string());
+        names.extend(listed_name(&ent?, include_hidden, only).map(String::from));
     }
     names.sort_by(|a, b| natural_cmp(a, b));
     Ok(names)
+}
+
+/// Copy a file into the zip through `buf`.
+fn copy(file: &mut std::fs::File, zip: &mut impl Write, buf: &mut [u8]) -> io::Result<()> {
+    loop {
+        match file.read(buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => zip.write_all(&buf[..n])?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn walk<W: Write>(
@@ -108,6 +125,7 @@ fn walk<W: Write>(
     spec: &ZipSpec,
     top: bool,
     count: &mut u64,
+    buf: &mut [u8],
 ) -> io::Result<()> {
     let only = spec.only.as_deref().filter(|_| top);
     let names = listed_names(dirfd, spec.include_hidden, only)?;
@@ -136,7 +154,7 @@ fn walk<W: Write>(
                     options(&Meta::from_stat(&st), &spec.tz, 0o755),
                 )
                 .map_err(zip_err)?;
-                walk(zip, &sub, &path, spec, false, count)?;
+                walk(zip, &sub, &path, spec, false, count, buf)?;
             }
             FileType::RegularFile => {
                 let fd = match openat(
@@ -155,7 +173,7 @@ fn walk<W: Write>(
                 zip.start_file(format!("{prefix}{name}"), options(&meta, &spec.tz, 0o644))
                     .map_err(zip_err)?;
                 let mut file = std::fs::File::from(fd);
-                io::copy(&mut file, zip)?;
+                copy(&mut file, zip, buf)?;
                 *count += 1;
             }
             _ => {}
@@ -168,7 +186,7 @@ fn walk<W: Write>(
 mod tests {
     use super::*;
     use crate::config::Config;
-    use std::io::{Cursor, Read};
+    use std::io::Cursor;
 
     #[test]
     fn zips_a_tree_and_reads_back() {

@@ -11,11 +11,15 @@ pub const MAX_QUERY: usize = 200;
 
 /// `s` without case and accents: "Gehäuse_Deckel" → "gehause_deckel", "Straße" → "strasse".
 pub fn fold(s: &str) -> String {
-    let folded: String = s
-        .nfkd()
-        .filter(|c| !is_combining_mark(*c))
-        .flat_map(char::to_lowercase)
-        .collect();
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    let mut folded = String::with_capacity(s.len());
+    folded.extend(
+        s.nfkd()
+            .filter(|c| !is_combining_mark(*c))
+            .flat_map(char::to_lowercase),
+    );
     if folded.contains('ß') {
         folded.replace('ß', "ss")
     } else {
@@ -46,6 +50,15 @@ impl Matcher {
     }
 
     pub fn matches(&self, name: &str) -> bool {
+        // Most names are plain ASCII, and folding those is only lower case: compare in
+        // place (names are short).
+        if name.is_ascii() {
+            let name = name.as_bytes();
+            return self.words.iter().all(|w| {
+                let w = w.as_bytes();
+                name.windows(w.len()).any(|at| at.eq_ignore_ascii_case(w))
+            });
+        }
         let name = fold(name);
         self.words.iter().all(|w| name.contains(w.as_str()))
     }

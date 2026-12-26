@@ -220,39 +220,55 @@ async fn check_basic(
 
 async fn resolve(st: &Shared, origin: Origin, cookie_value: &str) -> Option<CurrentUser> {
     let id_hash = session::hash_id(cookie_value);
-    let st = st.clone();
-    tokio::task::spawn_blocking(move || {
-        let s = st.db.session(&id_hash).ok()??;
-        let user = st.db.user(&s.user).ok()??;
-        let now = now();
+    let ok = |s: &Session, user: &User, now: i64| {
         let admin = user.role == ADMIN_ROLE;
-        if user.disabled
-            || user.is_agent()
-            || !session::is_valid(&s, now, &st.cfg.sessions, admin, origin)
-        {
-            let _ = st.db.delete_session(&id_hash);
-            return None;
-        }
-        if now - s.last_seen > session::TOUCH_EVERY {
-            let touched = Session {
-                last_seen: now,
-                ..s.clone()
-            };
-            let _ = st.db.put_session(&id_hash, &touched, false);
-        }
-        Some(CurrentUser {
-            key: s.user,
-            name: user.name,
-            role: user.role,
-            settings: user.settings,
-            csrf: s.csrf,
-            session_hash: id_hash,
-            must_change_password: user.must_change_password,
+        !user.disabled
+            && !user.is_agent()
+            && session::is_valid(s, now, &st.cfg.sessions, admin, origin)
+    };
+    let now = now();
+    // Nearly always: a page and its pictures are many requests of one session.
+    if let Some(known) = st.db.signed_in_known(&id_hash)
+        && ok(&known.0, &known.1, now)
+        && now - known.0.last_seen <= session::TOUCH_EVERY
+    {
+        return Some(current_user(&known.0, &known.1, id_hash));
+    }
+    let (db, hash) = (st.db.clone(), id_hash.clone());
+    let found = tokio::task::spawn_blocking(move || db.signed_in(&hash))
+        .await
+        .ok()?
+        .ok()??;
+    let (s, user) = &*found;
+    let valid = ok(s, user, now);
+    if !valid || now - s.last_seen > session::TOUCH_EVERY {
+        let (db, hash, found) = (st.db.clone(), id_hash.clone(), found.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            if valid {
+                let touched = Session {
+                    last_seen: now,
+                    ..found.0.clone()
+                };
+                db.put_session(&hash, &touched, false)
+            } else {
+                db.delete_session(&hash)
+            }
         })
-    })
-    .await
-    .ok()
-    .flatten()
+        .await;
+    }
+    valid.then(|| current_user(s, user, id_hash))
+}
+
+fn current_user(s: &Session, user: &User, session_hash: String) -> CurrentUser {
+    CurrentUser {
+        key: s.user.clone(),
+        name: user.name.clone(),
+        role: user.role.clone(),
+        settings: user.settings.clone(),
+        csrf: s.csrf.clone(),
+        session_hash,
+        must_change_password: user.must_change_password,
+    }
 }
 
 /// Browsers send `Origin` with every POST; it must be this site (public URL, or the host the

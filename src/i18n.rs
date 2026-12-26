@@ -272,10 +272,32 @@ impl I18n {
         unix_secs: i64,
         tz: &jiff::tz::TimeZone,
     ) -> String {
+        match jiff::Timestamp::from_second(unix_secs) {
+            Ok(ts) => self.format_zoned(lang, key, &ts.to_zoned(tz.clone())),
+            Err(_) => String::new(),
+        }
+    }
+
+    /// A listing row's times in one go: the date, date and time, and the local time for a
+    /// `<time datetime>` attribute (`2026-11-04T21:14`).
+    pub fn row_times(
+        &self,
+        lang: Lang,
+        unix_secs: i64,
+        tz: &jiff::tz::TimeZone,
+    ) -> (String, String, String) {
         let Ok(ts) = jiff::Timestamp::from_second(unix_secs) else {
-            return String::new();
+            return Default::default();
         };
         let z = ts.to_zoned(tz.clone());
+        (
+            self.format_zoned(lang, "format.date", &z),
+            self.format_zoned(lang, "format.datetime", &z),
+            iso_minute(&z),
+        )
+    }
+
+    fn format_zoned(&self, lang: Lang, key: &str, z: &jiff::Zoned) -> String {
         let months = if self.catalogs[lang.0].months.len() == 12 {
             &self.catalogs[lang.0].months
         } else {
@@ -285,7 +307,7 @@ impl I18n {
             .get(z.month() as usize - 1)
             .map(String::as_str)
             .unwrap_or("");
-        let mut out = String::new();
+        let mut out = String::with_capacity(24);
         let pattern = self.t(lang, key);
         let mut rest = pattern;
         while let Some(start) = rest.find('{') {
@@ -311,11 +333,44 @@ impl I18n {
     }
 }
 
+/// `2026-11-04T21:14`, in the zone of `z`.
+pub fn iso_minute(z: &jiff::Zoned) -> String {
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}",
+        z.year(),
+        z.month(),
+        z.day(),
+        z.hour(),
+        z.minute()
+    )
+}
+
+/// Fill in `{name}` placeholders. Values go in as they are: a file called "{date}" stays
+/// one. Unknown placeholders are left alone.
 fn substitute(template: &str, args: &[(&str, &str)]) -> String {
-    let mut out = template.to_string();
-    for (name, value) in args {
-        out = out.replace(&format!("{{{name}}}"), value);
+    let len = template.len() + args.iter().map(|(_, v)| v.len()).sum::<usize>();
+    let mut out = String::with_capacity(len);
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let (before, from) = rest.split_at(open);
+        out.push_str(before);
+        let value = from.find('}').and_then(|close| {
+            let name = &from[1..close];
+            let (_, value) = args.iter().find(|(n, _)| *n == name)?;
+            Some((value, close + 1))
+        });
+        match value {
+            Some((value, end)) => {
+                out.push_str(value);
+                rest = &from[end..];
+            }
+            None => {
+                out.push('{');
+                rest = &from[1..];
+            }
+        }
     }
+    out.push_str(rest);
     out
 }
 
@@ -337,6 +392,18 @@ mod tests {
             rest = &rest[a + b + 1..];
         }
         out
+    }
+
+    #[test]
+    fn placeholders_are_filled_once() {
+        let args = [("name", "{date}"), ("date", "5 Nov")];
+        assert_eq!(substitute("{name}, {date}", &args), "{date}, 5 Nov");
+        assert_eq!(substitute("{name} {name}", &args), "{date} {date}");
+        assert_eq!(
+            substitute("{other} {{name}} {", &args),
+            "{other} {{date}} {"
+        );
+        assert_eq!(substitute("plain", &args), "plain");
     }
 
     #[test]

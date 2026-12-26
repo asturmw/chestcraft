@@ -51,14 +51,11 @@ use axum::body::Body;
 use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use futures_util::StreamExt;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::json;
-use std::io::{self, SeekFrom};
+use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio_util::io::ReaderStream;
 
 const PAGE_SIZE: usize = 2000;
 /// Folder item counts in listings stop here.
@@ -165,7 +162,7 @@ pub async fn landing(
     uri: Uri,
 ) -> Response {
     if Query::parse(uri.query()).has("dirs") {
-        let names = st
+        let names: Vec<String> = st
             .volumes
             .iter()
             .filter(|v| {
@@ -173,7 +170,7 @@ pub async fn landing(
             })
             .map(|v| v.name().to_string())
             .collect();
-        return dirs_response(names, Perms::empty());
+        return dirs_response(&names, Perms::empty());
     }
     let ctx = page_ctx(&st, &headers, &principal, current.as_deref());
     let nav = nav::build(
@@ -357,7 +354,7 @@ pub async fn handle(
                     tokio::task::spawn_blocking(move || vol.subdirs(&rel, DIRS_CAP)).await
                 };
                 return match listed {
-                    Ok(Ok(names)) => dirs_response(names, perms),
+                    Ok(Ok(names)) => dirs_response(&names, perms),
                     _ => fail(&ctx, Fail::Internal),
                 };
             }
@@ -491,7 +488,7 @@ pub(super) fn wants_json(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.contains("application/json"))
 }
 
-fn dirs_response(dirs: Vec<String>, perms: Perms) -> Response {
+fn dirs_response(dirs: &[String], perms: Perms) -> Response {
     (
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         axum::Json(serde_json::json!({
@@ -703,6 +700,53 @@ pub fn crumbs(root: &(String, String), sub: &RelPath) -> Vec<Crumb> {
     out
 }
 
+/// One page of a sorted folder, and what the whole folder adds up to.
+struct Page {
+    slice: Vec<Entry>,
+    /// How many items each folder on this page holds (the size column of folders).
+    counts: Vec<Option<usize>>,
+    page: usize,
+    pages: usize,
+    total: usize,
+    total_bytes: u64,
+    has_files: bool,
+}
+
+impl Page {
+    fn of(
+        vol: &VolumeRoot,
+        rel: &RelPath,
+        mut entries: Vec<Entry>,
+        page: Option<usize>,
+        show_hidden: bool,
+    ) -> Page {
+        let total = entries.len();
+        let files = entries.iter().filter(|e| e.meta.kind != Kind::Dir);
+        let total_bytes = files.clone().map(|e| e.meta.size).sum();
+        let has_files = files.count() > 0;
+        let pages = total.div_ceil(PAGE_SIZE).max(1);
+        let page = page.unwrap_or(1).clamp(1, pages);
+        entries.truncate(page * PAGE_SIZE);
+        let slice = entries.split_off((page - 1) * PAGE_SIZE);
+        let counts = slice
+            .iter()
+            .map(|e| {
+                let sub = (e.meta.kind == Kind::Dir).then(|| rel.join(&e.name).ok())??;
+                vol.count(&sub, &e.meta, show_hidden, COUNT_CAP).ok()
+            })
+            .collect();
+        Page {
+            slice,
+            counts,
+            page,
+            pages,
+            total,
+            total_bytes,
+            has_files,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn listing(
     st: &AppState,
@@ -716,66 +760,40 @@ pub async fn listing(
 ) -> Response {
     let show_hidden = frame.admin && q.get("hidden") == Some("1");
     let badges = ctx.signed_in;
+    let order = ListOrder::of(q);
+    let (sort, desc) = (order.sort, order.desc);
+    let page = q.get("page").and_then(|p| p.parse::<usize>().ok());
+    // Everything that reads the disk or takes long, in one go off the async threads.
     let listed = {
         let (vol, rel, db) = (vol.clone(), rel.clone(), st.db.clone());
-        tokio::task::spawn_blocking(move || -> io::Result<(Vec<Entry>, Vec<crate::db::Share>)> {
-            let entries = vol.list(&rel, show_hidden)?;
+        tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let mut entries = vol.list(&rel, show_hidden)?;
+            order.sort(&mut entries);
+            let page = Page::of(&vol, &rel, entries, page, show_hidden);
             let shares = if badges {
-                db.shares().unwrap_or_default()
+                db.shares_now().unwrap_or_default()
             } else {
-                Vec::new()
+                Default::default()
             };
-            Ok((entries, shares))
+            Ok((page, shares))
         })
         .await
     };
-    let (mut entries, shares) = match listed {
+    let (listed, shares) = match listed {
         Ok(Ok(x)) => x,
         Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => return fail(ctx, Fail::NotFound),
         _ => return fail(ctx, Fail::Internal),
     };
     let shared = crate::shares::shared_names(&shares, vol.name(), &rel, now());
-
-    let order = ListOrder::of(q);
-    let (sort, desc) = (order.sort, order.desc);
-    order.sort(&mut entries);
-
-    let total = entries.len();
-    let total_bytes: u64 = entries
-        .iter()
-        .filter(|e| e.meta.kind != Kind::Dir)
-        .map(|e| e.meta.size)
-        .sum();
-    let has_files = entries.iter().any(|e| e.meta.kind != Kind::Dir);
-    let pages = total.div_ceil(PAGE_SIZE).max(1);
-    let page = q
-        .get("page")
-        .and_then(|p| p.parse::<usize>().ok())
-        .unwrap_or(1)
-        .clamp(1, pages);
-    let slice = entries[(page - 1) * PAGE_SIZE..(page * PAGE_SIZE).min(total)].to_vec();
-    // How many items each folder on this page holds (the size column of folders).
-    let counts: Vec<Option<usize>> = {
-        let (vol, rel, names) = (
-            vol.clone(),
-            rel.clone(),
-            slice
-                .iter()
-                .map(|e| (e.meta.kind == Kind::Dir).then(|| e.name.clone()))
-                .collect::<Vec<_>>(),
-        );
-        tokio::task::spawn_blocking(move || {
-            names
-                .iter()
-                .map(|n| {
-                    let sub = rel.join(n.as_ref()?).ok()?;
-                    vol.count(&sub, show_hidden, COUNT_CAP).ok()
-                })
-                .collect()
-        })
-        .await
-        .unwrap_or_default()
-    };
+    let Page {
+        slice,
+        counts,
+        page,
+        pages,
+        total,
+        total_bytes,
+        has_files,
+    } = listed;
     let view_layout = frame
         .layout
         .chosen()
@@ -812,7 +830,7 @@ pub async fn listing(
             } else {
                 ctx.size(e.meta.size)
             };
-            let date = ctx.date(e.meta.mtime);
+            let (date, modified, modified_iso) = ctx.row_times(e.meta.mtime);
             Row {
                 id: row_id(i),
                 name: e.name.clone(),
@@ -837,8 +855,8 @@ pub async fn listing(
                     ctx.tf("browser.meta", &[("size", &size), ("date", &date)])
                 },
                 size,
-                modified: ctx.datetime(e.meta.mtime),
-                modified_iso: ctx.iso_local(e.meta.mtime),
+                modified,
+                modified_iso,
                 shared: shared.get(&e.name).map(|until| match until {
                     Some(t) => ctx.tf("browser.shared_until", &[("date", &ctx.date(*t))]),
                     None => ctx.t("browser.shared_forever").to_string(),
@@ -1151,16 +1169,8 @@ pub async fn download(
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
-    let mut file = tokio::fs::File::from_std(std::fs::File::from(fd));
-    if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
-    let body = ReaderStream::with_capacity(file.take(len), 256 * 1024).map(move |chunk| {
-        let _slot = &guard;
-        chunk
-    });
     builder
-        .body(Body::from_stream(body))
+        .body(stream::file_body(fd, start, len, guard))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 

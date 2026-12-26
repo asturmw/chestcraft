@@ -12,10 +12,10 @@ use rustix::fs::{
     statat,
 };
 use rustix::io::Errno;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const BENEATH: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_MAGICLINKS);
 
@@ -34,6 +34,10 @@ pub struct Meta {
     /// Modification time, Unix seconds.
     pub mtime: i64,
     pub mtime_nsec: u32,
+    /// Last change of the inode (contents, name list or attributes); unlike `mtime`,
+    /// nobody can set it.
+    pub ctime: i64,
+    pub ctime_nsec: u32,
     pub ino: u64,
     pub dev: u64,
 }
@@ -52,6 +56,8 @@ impl Meta {
             size: st.st_size as u64,
             mtime: st.st_mtime as i64,
             mtime_nsec: st.st_mtime_nsec as u32,
+            ctime: st.st_ctime as i64,
+            ctime_nsec: st.st_ctime_nsec as u32,
             ino: st.st_ino as u64,
             dev: st.st_dev as u64,
         }
@@ -85,6 +91,42 @@ pub struct VolumeRoot {
     root: OwnedFd,
     /// Roots of other volumes inside this one (by configured path), relative to it.
     nested: Vec<RelPath>,
+    known: Mutex<Known>,
+}
+
+/// Which state of a folder something was read from: any entry added, removed or renamed
+/// changes its ctime. The rest tells the reads apart (hidden names, cap).
+type FolderState = (u64, u64, i64, u32, bool, usize);
+
+/// A folder changed this recently may change again without a new ctime (file systems stamp
+/// it with a clock of a few milliseconds), so what was read from it isn't kept.
+const SETTLED_SECS: i64 = 2;
+/// Folders remembered per volume; past that everything is forgotten and read again.
+const KNOWN_COUNTS: usize = 20_000;
+const KNOWN_SUBDIRS: usize = 128;
+
+/// What listings and the sidebar ask about folders on every page, for folders that haven't
+/// changed since: reading them again would cost a disk access per folder shown.
+#[derive(Default)]
+struct Known {
+    counts: HashMap<FolderState, usize>,
+    subdirs: HashMap<FolderState, Arc<Vec<String>>>,
+}
+
+fn folder_state(m: &Meta, include_hidden: bool, cap: usize) -> FolderState {
+    (m.dev, m.ino, m.ctime, m.ctime_nsec, include_hidden, cap)
+}
+
+/// May something read from a folder in this state just now be kept?
+fn settled(m: &Meta) -> bool {
+    jiff::Timestamp::now().as_second() - m.ctime >= SETTLED_SECS
+}
+
+fn keep<T>(map: &mut HashMap<FolderState, T>, max: usize, state: FolderState, value: T) {
+    if map.len() >= max {
+        map.clear();
+    }
+    map.insert(state, value);
 }
 
 /// The open volumes. Volumes whose directory can't be opened are left out (and logged),
@@ -171,6 +213,7 @@ impl VolumeRoot {
             cfg,
             root,
             nested: Vec::new(),
+            known: Mutex::default(),
         })
     }
 
@@ -268,13 +311,15 @@ impl VolumeRoot {
 
     /// What [`Self::list`] would show of one directory entry, from the directory entry alone
     /// where its type is known (no stat for plain files and folders): None when `list`
-    /// leaves it out, else whether it is a folder.
+    /// leaves it out, else whether it is a folder. `followed` is set for a symlink: what it
+    /// shows depends on more than this directory.
     fn shown_kind(
         &self,
         dirfd: &OwnedFd,
         rel: &RelPath,
         ent: &rustix::fs::DirEntry,
         include_hidden: bool,
+        followed: &mut bool,
     ) -> Option<bool> {
         let cname = ent.file_name();
         let bytes = cname.to_bytes();
@@ -296,6 +341,7 @@ impl VolumeRoot {
         match ft {
             FileType::Directory => Some(true),
             FileType::Symlink => {
+                *followed = true;
                 let meta = self.stat(&rel.join(name).ok()?).ok()?;
                 Some(meta.kind == Kind::Dir)
             }
@@ -303,31 +349,60 @@ impl VolumeRoot {
         }
     }
 
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The names of the folders in a directory (no dot-names), sorted naturally, at most
     /// `cap` of them: the sidebar's folder tree.
-    pub fn subdirs(&self, rel: &RelPath, cap: usize) -> io::Result<Vec<String>> {
+    pub fn subdirs(&self, rel: &RelPath, cap: usize) -> io::Result<Arc<Vec<String>>> {
         let dirfd = self.open_dir(rel)?;
+        // Taken before reading: a change meanwhile gives the folder another state.
+        let meta = Self::meta(&dirfd)?;
+        let state = folder_state(&meta, false, cap);
+        if let Some(names) = self.known().subdirs.get(&state) {
+            return Ok(names.clone());
+        }
         let mut dir = Dir::read_from(&dirfd)?;
         let mut out = Vec::new();
+        let mut followed = false;
         while let Some(ent) = dir.read() {
             let ent = ent?;
-            if self.shown_kind(&dirfd, rel, &ent, false) == Some(true) {
+            if self.shown_kind(&dirfd, rel, &ent, false, &mut followed) == Some(true) {
                 out.push(ent.file_name().to_string_lossy().into_owned());
             }
         }
         out.sort_by(|a, b| crate::fs::sort::natural_cmp(a, b));
         out.truncate(cap);
+        let out = Arc::new(out);
+        if !followed && settled(&meta) {
+            keep(&mut self.known().subdirs, KNOWN_SUBDIRS, state, out.clone());
+        }
         Ok(out)
     }
 
     /// How many entries [`Self::list`] would show in a directory, counting up to `cap`.
-    pub fn count(&self, rel: &RelPath, include_hidden: bool, cap: usize) -> io::Result<usize> {
+    /// `meta`: the directory's, as a listing just read it.
+    pub fn count(
+        &self,
+        rel: &RelPath,
+        meta: &Meta,
+        include_hidden: bool,
+        cap: usize,
+    ) -> io::Result<usize> {
+        let state = folder_state(meta, include_hidden, cap);
+        if let Some(n) = self.known().counts.get(&state) {
+            return Ok(*n);
+        }
         let dirfd = self.open_dir(rel)?;
+        let meta = Self::meta(&dirfd)?;
+        let state = folder_state(&meta, include_hidden, cap);
         let mut dir = Dir::read_from(&dirfd)?;
         let mut n = 0;
+        let mut followed = false;
         while let Some(ent) = dir.read() {
             if self
-                .shown_kind(&dirfd, rel, &ent?, include_hidden)
+                .shown_kind(&dirfd, rel, &ent?, include_hidden, &mut followed)
                 .is_some()
             {
                 n += 1;
@@ -335,6 +410,9 @@ impl VolumeRoot {
                     break;
                 }
             }
+        }
+        if !followed && settled(&meta) {
+            keep(&mut self.known().counts, KNOWN_COUNTS, state, n);
         }
         Ok(n)
     }
@@ -388,21 +466,73 @@ mod tests {
         symlink(outside.path(), root.join("Escape")).unwrap();
         let v = volume(root);
         assert_eq!(
-            v.subdirs(&RelPath::root(), 10).unwrap(),
+            *v.subdirs(&RelPath::root(), 10).unwrap(),
             ["Archiv 9", "Archiv 10", "Link", "Werkstatt"]
         );
         assert_eq!(
-            v.subdirs(&RelPath::root(), 2).unwrap(),
+            *v.subdirs(&RelPath::root(), 2).unwrap(),
             ["Archiv 9", "Archiv 10"]
         );
         let listed = v.list(&RelPath::root(), false).unwrap().len();
-        assert_eq!(v.count(&RelPath::root(), false, 100).unwrap(), listed);
+        let count = |hidden, cap| {
+            let meta = v.stat(&RelPath::root()).unwrap();
+            v.count(&RelPath::root(), &meta, hidden, cap).unwrap()
+        };
+        assert_eq!(count(false, 100), listed);
         assert_eq!(listed, 5);
         assert_eq!(
-            v.count(&RelPath::root(), true, 100).unwrap(),
+            count(true, 100),
             v.list(&RelPath::root(), true).unwrap().len()
         );
-        assert_eq!(v.count(&RelPath::root(), false, 3).unwrap(), 3);
+        assert_eq!(count(false, 3), 3);
+    }
+
+    /// Item counts and folder names are remembered while a folder stays as it is, and only
+    /// then: a set-back mtime, a fresh change or a symlink must not leave old answers.
+    #[test]
+    fn remembered_folders_follow_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("a/one")).unwrap();
+        let v = volume(root);
+        let see = || {
+            let meta = v.stat(&p("a")).unwrap();
+            (
+                v.count(&p("a"), &meta, false, 100).unwrap(),
+                v.subdirs(&p("a"), 100).unwrap().len(),
+            )
+        };
+        let remembered = || {
+            let k = v.known();
+            (k.counts.len(), k.subdirs.len())
+        };
+        assert_eq!(see(), (1, 1));
+        // Changed a moment ago: read, not remembered.
+        assert_eq!(remembered(), (0, 0));
+        std::thread::sleep(std::time::Duration::from_secs(SETTLED_SECS as u64 + 1));
+        assert_eq!(see(), (1, 1));
+        assert_eq!(remembered(), (1, 1));
+        assert_eq!(see(), (1, 1));
+
+        // Something new, and the folder's mtime set back to what it was (as sync tools do).
+        let before = std::fs::metadata(root.join("a"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::fs::create_dir(root.join("a/two")).unwrap();
+        std::fs::File::open(root.join("a"))
+            .unwrap()
+            .set_modified(before)
+            .unwrap();
+        assert_eq!(see(), (2, 2));
+
+        // What a symlink shows can change without its folder changing.
+        symlink("../gone", root.join("a/link")).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(SETTLED_SECS as u64 + 1));
+        assert_eq!(see(), (2, 2));
+        assert_eq!(remembered(), (1, 1));
+        std::fs::create_dir(root.join("gone")).unwrap();
+        assert_eq!(see(), (3, 3));
     }
 
     #[test]
