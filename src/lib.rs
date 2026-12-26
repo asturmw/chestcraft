@@ -6,6 +6,7 @@ pub const VERSION: &str = match option_env!("CHESTCRAFT_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
+pub mod alloc;
 pub mod appearance;
 pub mod auth;
 pub mod backup;

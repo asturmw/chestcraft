@@ -5,6 +5,11 @@ use std::process::ExitCode;
 
 use chestcraft::VERSION;
 
+/// The static build's system allocator (musl) locks on every call; see `chestcraft::alloc`.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOC: chestcraft::alloc::ThreadCached = chestcraft::alloc::ThreadCached;
+
 #[derive(Parser)]
 #[command(name = "chestcraft", version = VERSION, about = "File sharing for a home NAS")]
 struct Cli {
