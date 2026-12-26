@@ -1,45 +1,31 @@
 //! Static files embedded at build time (see build.rs), served under /.cc/assets/.
 
+use super::compress;
 use axum::extract::Path;
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use std::collections::HashMap;
-use std::sync::LazyLock;
 
-include!(concat!(env!("OUT_DIR"), "/assets.rs"));
-
+/// One embedded file.
 struct Asset {
+    name: &'static str,
+    /// Of its contents: the version in its URL and its ETag.
+    hash: &'static str,
     bytes: &'static [u8],
-    hash: String,
+    /// The same, compressed, where that is worth it.
+    gzip: Option<&'static [u8]>,
 }
 
-static INDEX: LazyLock<HashMap<&'static str, Asset>> = LazyLock::new(|| {
-    ASSETS
-        .iter()
-        .map(|(name, bytes)| {
-            (
-                *name,
-                Asset {
-                    bytes,
-                    hash: format!("{:016x}", fnv1a(bytes)),
-                },
-            )
-        })
-        .collect()
-});
+// `ASSETS`, sorted by name.
+include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
-fn fnv1a(data: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in data {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
+fn find(path: &str) -> Option<&'static Asset> {
+    let at = ASSETS.binary_search_by(|a| a.name.cmp(path)).ok()?;
+    Some(&ASSETS[at])
 }
 
 /// URL of an asset with a content version, so browsers may cache it for a year.
 pub fn url(path: &str) -> String {
-    match INDEX.get(path) {
+    match find(path) {
         Some(a) => format!("/.cc/assets/{path}?v={}", &a.hash[..12]),
         None => format!("/.cc/assets/{path}"),
     }
@@ -47,23 +33,21 @@ pub fn url(path: &str) -> String {
 
 /// Is `path` embedded?
 pub fn has(path: &str) -> bool {
-    INDEX.contains_key(path)
+    find(path).is_some()
 }
 
 /// Stylesheet URL of a skin, if that skin is embedded.
 pub fn skin_css(skin: &str) -> Option<String> {
     let path = format!("skins/{skin}.css");
-    INDEX.contains_key(path.as_str()).then(|| url(&path))
+    has(&path).then(|| url(&path))
 }
 
 /// Skins found in the embedded assets (`skins/<name>.css`), sorted.
 pub fn skins() -> Vec<&'static str> {
-    let mut v: Vec<&'static str> = INDEX
-        .keys()
-        .filter_map(|k| k.strip_prefix("skins/")?.strip_suffix(".css"))
-        .collect();
-    v.sort_unstable();
-    v
+    ASSETS
+        .iter()
+        .filter_map(|a| a.name.strip_prefix("skins/")?.strip_suffix(".css"))
+        .collect()
 }
 
 fn content_type(path: &str) -> &'static str {
@@ -83,10 +67,13 @@ fn content_type(path: &str) -> &'static str {
 }
 
 pub async fn serve(Path(path): Path<String>, uri: Uri, headers: HeaderMap) -> Response {
-    let Some(asset) = INDEX.get(path.as_str()) else {
+    let Some(asset) = find(&path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let etag = format!("\"{}\"", asset.hash);
+    let packed = asset.gzip.filter(|_| compress::accepts_gzip(&headers));
+    // Each encoding has its own tag (RFC 9110, 8.8.3).
+    let encoding = if packed.is_some() { "-gz" } else { "" };
+    let etag = format!("\"{}{encoding}\"", asset.hash);
     let version = format!("v={}", &asset.hash[..12]);
     let versioned = uri
         .query()
@@ -107,20 +94,76 @@ pub async fn serve(Path(path): Path<String>, uri: Uri, headers: HeaderMap) -> Re
         )
             .into_response();
     }
-    (
+    let mut res = (
         [
             (header::CONTENT_TYPE, content_type(&path).to_string()),
             (header::ETAG, etag),
             (header::CACHE_CONTROL, cache.to_string()),
         ],
-        asset.bytes,
+        packed.unwrap_or(asset.bytes),
     )
-        .into_response()
+        .into_response();
+    if asset.gzip.is_some() {
+        compress::mark(res.headers_mut(), packed.is_some());
+    }
+    res
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_are_found_and_text_has_a_small_copy() {
+        assert!(ASSETS.windows(2).all(|w| w[0].name < w[1].name));
+        for a in ASSETS {
+            assert!(std::ptr::eq(find(a.name).unwrap(), a));
+        }
+        assert!(!has("nothing.css"));
+        let css = find("app.css").unwrap();
+        let mut plain = Vec::new();
+        std::io::Read::read_to_end(
+            &mut flate2::read::GzDecoder::new(css.gzip.unwrap()),
+            &mut plain,
+        )
+        .unwrap();
+        assert!(plain == css.bytes);
+        assert!(css.gzip.unwrap().len() * 3 < css.bytes.len());
+        assert!(
+            ASSETS
+                .iter()
+                .all(|a| !a.name.ends_with(".woff2") || a.gzip.is_none())
+        );
+    }
+
+    #[tokio::test]
+    async fn the_small_copy_goes_to_who_takes_it() {
+        let get = async |accept: Option<&str>, etag: Option<&str>| {
+            let mut h = HeaderMap::new();
+            if let Some(a) = accept {
+                h.insert(header::ACCEPT_ENCODING, a.parse().unwrap());
+            }
+            if let Some(t) = etag {
+                h.insert(header::IF_NONE_MATCH, t.parse().unwrap());
+            }
+            let uri: Uri = url("app.css").parse().unwrap();
+            let res = serve(Path("app.css".into()), uri, h).await;
+            let (parts, body) = res.into_parts();
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            (parts, body.len())
+        };
+        let (plain, len) = get(None, None).await;
+        assert_eq!(len, find("app.css").unwrap().bytes.len());
+        assert!(!plain.headers.contains_key(header::CONTENT_ENCODING));
+        assert_eq!(plain.headers[header::VARY], "accept-encoding");
+        let (packed, small) = get(Some("gzip, br"), None).await;
+        assert_eq!(packed.headers[header::CONTENT_ENCODING], "gzip");
+        assert!(small < len);
+        let tag = packed.headers[header::ETAG].to_str().unwrap().to_string();
+        assert_ne!(tag, plain.headers[header::ETAG]);
+        let (again, none) = get(Some("gzip, br"), Some(&tag)).await;
+        assert_eq!((again.status, none), (StatusCode::NOT_MODIFIED, 0));
+    }
 
     /// The skin default backgrounds from the design branch are embedded, a light twin for
     /// every dark one; they take effect once the skin stylesheets are embedded too.

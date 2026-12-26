@@ -9,6 +9,7 @@ mod assets;
 mod auth;
 mod charts;
 mod client;
+mod compress;
 mod dashboard;
 mod du;
 mod files;
@@ -252,7 +253,6 @@ pub fn router(state: Shared) -> Router {
         .route("/", get(files::landing).fallback(dav_or_405))
         .route("/robots.txt", get(robots))
         .route("/favicon.ico", get(favicon))
-        .route("/.cc/assets/{*path}", get(assets::serve))
         .route("/.cc/login", get(auth::login_page).post(auth::login_submit))
         .route("/.cc/logout", post(auth::logout))
         .route(
@@ -336,7 +336,10 @@ pub fn router(state: Shared) -> Router {
         // No sessions or Basic auth here: these answer even when the database hangs, and
         // the API takes only its own tokens.
         .route("/healthz", get(status::healthz))
+        // The same for everyone: no session is looked up for them.
+        .route("/.cc/assets/{*path}", get(assets::serve))
         .route("/api/v1/status", get(status::status))
+        .layer(middleware::from_fn(compress::layer))
         // `client::layer` must stay outermost: `headers::security` reads `ClientInfo` from
         // the request to decide whether to set HSTS (HTTPS requests only).
         .layer(middleware::from_fn(headers::security))

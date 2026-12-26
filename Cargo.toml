@@ -12,6 +12,7 @@ bitflags = "2.13.2"
 bs58 = "0.5.1"
 bytes = "1.12.1"
 clap = { version = "4.6.7", features = ["derive"] }
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 futures-util = "0.3.34"
 getrandom = "0.4.3"
 governor = "0.10.4"
@@ -43,6 +44,9 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 unicode-normalization = "0.1.25"
 zip = { version = "9.4.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[build-dependencies]
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 
 [dev-dependencies]
 proptest = "1.12.0"
