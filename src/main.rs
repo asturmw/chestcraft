@@ -235,7 +235,11 @@ fn serve(path: &Path) -> ExitCode {
     for w in config::check_environment(&cfg).warnings {
         tracing::warn!("{w}");
     }
+    // Files, the database and pictures are worked on by blocking threads; these only build
+    // pages and move data. More of them cost memory and wake each other up.
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
     let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
         .enable_all()
         .build()
     {

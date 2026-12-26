@@ -471,6 +471,27 @@ public write, shares from the UI), and the next UI slices as the design delivers
   (`data-js="tree-level"`, a long level scrolls in itself, `app.js` scrolls to the current
   folder). My shares and the share details copy the link again (`copy.js`,
   `data-t-copied`; not once revoked, in the list also not once expired). The alerts page links `dashboard.css`.
+- Performance (2026-12-26, owner: "make chestcraft 10x faster" with less resources), measured
+  with the static release build, old → new. CPU per request: listing of 6,300 files under
+  four clients 835 → 25 ms (one client 76 → 20), folder with 50 subfolders 18.7 → 1.7 ms,
+  landing 0.72 → 0.09 ms, search over 100,000 names 222 → 40 ms, 12-MP grid thumbnail 140 →
+  32 ms, viewer size 294 → 102 ms, a 4-GB download 4.7 → 1.1 s, dashboard 0.6 → 0.3 ms.
+  Memory idle 21 → 15 MB, peak 78 → 52 MB; 5 threads idle instead of 17. What did it: a
+  per-thread cache in front of musl's malloc (`src/alloc.rs`; musl has one lock for the whole
+  process, that was most of the time under load), four async workers, name comparison without
+  sort keys, item counts and folder names remembered by the folder's ctime
+  (`fs/volume.rs::Known`), search that stats only its hits, reused 256-KiB buffers
+  (`web/stream.rs`), sessions + shares in memory until the next DB write (`Db::commit`), gzip
+  for pages/JSON (`web/compress.rs`; a 2,000-row page 2.6 MB → 211 KB) and at build time for
+  assets, `?du=each` (one streamed answer for all folder sizes, subtotals kept), JPEGs
+  shrunk while decoding (`fs/thumbs/jpeg.rs`), and the health monitor reading its slow parts
+  every five minutes unless somebody looks (`health/storage.rs`, `Monitor::watch`;
+  snapshots only when `snapshots_changed` moved; on the NAS about 210 → 13 ms of CPU per idle
+  minute, calculated from the commands' times there, to be checked after a deploy). Slowest
+  part left for huge folders: the browser itself, about a second for 2,000 rows (table
+  layout and one `<svg><use>` per icon). Rows as flex/grid with `content-visibility: auto`
+  halved that in a trial; it changes the design's table, so it is a request for the design
+  session.
 - Open: For the design session (not in its NOTES yet): the dashboard screen (provisional
   `dashboard.css`, activity charts), the app bar's look switches, tablet nav (the `appbar__menu`
   drawer, provisional now), the account menu, the upload split button (provisional), an

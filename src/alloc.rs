@@ -27,10 +27,10 @@ const CLASSES: [usize; 28] = [
     1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096,
 ];
 /// Bytes of one class a thread keeps (but at least [`KEEP_MIN`] blocks).
-const KEEP_PER_CLASS: usize = 16 << 10;
+const KEEP_PER_CLASS: usize = 8 << 10;
 const KEEP_MIN: usize = 8;
 /// Bytes a thread keeps in all.
-const KEEP_TOTAL: usize = 192 << 10;
+const KEEP_TOTAL: usize = 64 << 10;
 
 /// Class index by `(size + 15) / 16`.
 const CLASS_OF: [u8; MAX_SMALL / STEP + 1] = {
