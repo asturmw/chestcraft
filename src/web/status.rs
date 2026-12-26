@@ -113,6 +113,7 @@ pub async fn status(
         return unauthorized("invalid token");
     }
     st.backoff.succeed(client.ip, BACKOFF_SCOPE);
+    st.health.watch(now);
     let channels = {
         let st = st.clone();
         tokio::task::spawn_blocking(move || channels(&st))
@@ -141,6 +142,9 @@ pub struct Status {
     pub verdict: Verdict,
     /// When the newest snapshot was taken; null before the first one.
     pub as_of: Option<i64>,
+    /// When the slow parts of it were read (pool sizes, datasets, the counts in `app`): up
+    /// to five minutes earlier while nobody asks.
+    pub slow_as_of: Option<i64>,
     /// State of each health source in the snapshot.
     pub sources: BTreeMap<&'static str, Source>,
     pub alerts: Vec<AlertOut>,
@@ -399,6 +403,7 @@ pub fn build(
         problems,
         verdict: alerts::verdict(&active, as_of.map(|t| now - t)),
         as_of,
+        slow_as_of: snap.map(|s| s.slow_taken),
         sources: BTreeMap::new(),
         alerts: active
             .iter()

@@ -2,8 +2,14 @@
 //! each one belongs to. Works without privileges; SMART data comes from the collector.
 
 use super::smart::Smart;
+use super::storage::older_than;
 use serde::Serialize;
+use std::collections::HashMap;
+use std::os::unix::fs::DirEntryExt;
 use std::path::{Path, PathBuf};
+
+/// How long [`Known`] trusts what it read about the disks.
+const KNOWN_SECS: i64 = 5 * 60;
 
 /// Block devices that are not disks.
 const NOT_DISKS: &[&str] = &[
@@ -211,6 +217,70 @@ pub fn disk_of_path(sys: &Path, path: &str) -> Option<String> {
     parent_disk(sys, &block)
 }
 
+/// The disks and the partitions that lead to them, kept while `<sys>/block` lists the same
+/// devices. That listing is read every time, so a disk that comes or goes shows at once; one
+/// that was swapped under the same name too, because its entry gets a new inode number.
+#[derive(Debug, Default)]
+pub struct Known {
+    at: i64,
+    listing: Vec<(String, u64)>,
+    /// Two readings in a row saw this listing. Right after a disk appeared, udev may not
+    /// have made its links yet, so the first reading isn't trusted for long.
+    settled: bool,
+    disks: Vec<BlockDisk>,
+    /// Vdev path → disk.
+    paths: HashMap<String, String>,
+    /// Partition → disk.
+    parents: HashMap<String, String>,
+}
+
+impl Known {
+    /// The disks now (as [`discover`]).
+    pub fn disks(&mut self, sys: &Path, dev: &Path, now: i64) -> Vec<BlockDisk> {
+        let mut listing: Vec<(String, u64)> = std::fs::read_dir(sys.join("block"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.ino()))
+            .collect();
+        listing.sort();
+        let same = listing == self.listing;
+        if !same || !self.settled || older_than(self.at, now, KNOWN_SECS) {
+            *self = Known {
+                at: now,
+                settled: same,
+                listing,
+                disks: discover(sys, dev),
+                ..Known::default()
+            };
+        }
+        self.disks.clone()
+    }
+
+    /// As [`disk_of_path`]; what isn't found is looked up again the next time.
+    pub fn disk_of_path(&mut self, sys: &Path, path: &str) -> Option<String> {
+        remember(&mut self.paths, path, || disk_of_path(sys, path))
+    }
+
+    /// As [`parent_disk`].
+    pub fn parent_disk(&mut self, sys: &Path, block: &str) -> Option<String> {
+        remember(&mut self.parents, block, || parent_disk(sys, block))
+    }
+}
+
+fn remember(
+    known: &mut HashMap<String, String>,
+    key: &str,
+    find: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if let Some(d) = known.get(key) {
+        return Some(d.clone());
+    }
+    let found = find()?;
+    known.insert(key.to_string(), found.clone());
+    Some(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,6 +388,43 @@ mod tests {
             disk_of_path(&sys, link.to_str().unwrap()).as_deref(),
             Some("sda")
         );
+    }
+
+    #[test]
+    fn known_disks_follow_the_listing() {
+        let t = fake_sys();
+        let (sys, dev) = (t.path().join("sys"), t.path().join("dev"));
+        let names = |v: &[BlockDisk]| v.iter().map(|d| d.name.clone()).collect::<Vec<_>>();
+        let model = sys.join("devices/pci0000:00/ata0/host0/target0:0:0/0:0:0:0/model");
+        let mut k = Known::default();
+        let first = k.disks(&sys, &dev, 1000);
+        assert_eq!(first, discover(&sys, &dev));
+        // Read once more a minute later (udev may have been behind), then kept.
+        std::fs::write(&model, "A\n").unwrap();
+        assert_eq!(k.disks(&sys, &dev, 1060)[0].model, "A");
+        std::fs::write(&model, "B\n").unwrap();
+        assert_eq!(k.disks(&sys, &dev, 1120)[0].model, "A");
+        let link = dev.join("disk/by-partuuid/0000-1111");
+        let link = link.to_str().unwrap();
+        assert_eq!(k.disk_of_path(&sys, link).as_deref(), Some("sda"));
+        assert_eq!(k.parent_disk(&sys, "sda1").as_deref(), Some("sda"));
+        assert_eq!(k.parent_disk(&sys, "sdz9"), None);
+        assert_eq!(k.disks(&sys, &dev, 1359)[0].model, "A");
+        assert_eq!(k.disks(&sys, &dev, 1360)[0].model, "B");
+        // A disk that vanishes is gone in the next reading, and so is what led to it.
+        assert_eq!(k.disk_of_path(&sys, link).as_deref(), Some("sda"));
+        std::fs::remove_file(sys.join("block/sda")).unwrap();
+        std::fs::remove_file(sys.join("class/block/sda1")).unwrap();
+        assert_eq!(names(&k.disks(&sys, &dev, 1370)), ["sdb", "nvme0n1"]);
+        assert_eq!(k.disk_of_path(&sys, link), None);
+        // Another disk under the same name: a new entry in the listing.
+        k.disks(&sys, &dev, 1380);
+        k.disks(&sys, &dev, 1390);
+        let sdb = std::fs::read_link(sys.join("block/sdb")).unwrap();
+        std::fs::write(sdb.join("device/model"), "Other\n").unwrap();
+        symlink(&sdb, sys.join("block/new")).unwrap();
+        std::fs::rename(sys.join("block/new"), sys.join("block/sdb")).unwrap();
+        assert_eq!(k.disks(&sys, &dev, 1400)[0].model, "Other");
     }
 
     #[test]

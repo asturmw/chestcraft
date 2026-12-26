@@ -1218,8 +1218,15 @@ async fn health_tools_only_for_health_roles() {
         )
         .unwrap(),
     );
+    snap.slow_taken -= 200;
     e.st.health.set_latest(snap);
     let h = e.ok(&e.ops, "health_summary", json!({})).await;
+    assert!(
+        h["slow_as_of"].is_string() && h["slow_as_of"] != h["as_of"],
+        "{h}"
+    );
+    // Agents asking for health count as somebody looking.
+    assert!(e.st.health.watched(now()));
     assert_eq!(h["pools"][0]["name"], json!("tank"), "{h}");
     assert!(h["data_age_secs"].as_i64().unwrap() < 60);
     let p = e.ok(&e.ops, "pool", json!({ "name": "tank" })).await;

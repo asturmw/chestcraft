@@ -1,0 +1,7 @@
+tank/docs@autosnap_2026-11-06_07:00:00_hourly	1793948400
+tank/docs@autosnap_2026-11-06_08:00:00_hourly	1793952000
+tank/docs@autosnap_2026-11-06_09:00:00_hourly	1793955600
+tank/docs@autosnap_2026-11-05_00:00:00_daily	1793840400
+tank/media/video@autosnap_2026-11-03_00:00:00_daily	1793667600
+tank/media/video@autosnap_2026-11-02_00:00:00_daily	1793581200
+tank@pre-restructure	1791363600

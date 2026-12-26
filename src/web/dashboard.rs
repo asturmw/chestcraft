@@ -105,6 +105,7 @@ pub async fn page(
     ctx.scripts.push("dashboard.js");
     ctx.styles.push(super::assets::url("dashboard.css"));
     let now = now();
+    st.health.watch(now);
     let log: Vec<LogEntry> = {
         let st = st.clone();
         tokio::task::spawn_blocking(move || st.db.alert_log::<LogEntry>(300).unwrap_or_default())

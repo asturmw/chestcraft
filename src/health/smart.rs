@@ -1,6 +1,7 @@
 //! SMART data: what `smartctl -j -a` reports for ATA, SCSI/SAS and NVMe disks, boiled down
 //! to what the dashboard and the alerts use, and the file the root collector writes.
 
+use super::disks::SmartState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -31,6 +32,60 @@ pub struct CollectedDisk {
     /// smartctl's JSON output.
     #[serde(default)]
     pub smartctl: Option<Value>,
+}
+
+/// A [`CollectFile`] without smartctl's output, which is large: what the server keeps while
+/// the file stays the same.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Readings {
+    pub collected: i64,
+    pub disks: Vec<Reading>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reading {
+    pub device: String,
+    pub serial: Option<String>,
+    pub state: SmartState,
+    pub smart: Option<Smart>,
+}
+
+impl From<&CollectFile> for Readings {
+    fn from(file: &CollectFile) -> Readings {
+        Readings {
+            collected: file.collected,
+            disks: file.disks.iter().map(Reading::from).collect(),
+        }
+    }
+}
+
+impl From<&CollectedDisk> for Reading {
+    fn from(c: &CollectedDisk) -> Reading {
+        let smart = c
+            .smartctl
+            .as_ref()
+            .filter(|v| has_data(v))
+            .map(|v| parse(v, c.checked));
+        let state = match (&c.error, &smart, &c.smartctl) {
+            (Some(e), None, _) => SmartState::Error { message: e.clone() },
+            (_, None, Some(v)) if !supported(v) => SmartState::Unsupported,
+            (_, None, _) => SmartState::Error {
+                message: c
+                    .smartctl
+                    .as_ref()
+                    .and_then(error_message)
+                    .unwrap_or_else(|| "no SMART data".into()),
+            },
+            (_, Some(_), _) if c.standby => SmartState::Standby,
+            (_, Some(_), _) => SmartState::Ok,
+        };
+        Reading {
+            device: c.device.clone(),
+            serial: c.serial.clone(),
+            state,
+            smart,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

@@ -132,6 +132,8 @@ async fn status_api_wants_a_token_from_the_lan() {
     let r = e.status_from("127.0.0.1", &[], None).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     assert_eq!(r.header("www-authenticate"), "Bearer realm=\"chestcraft\"");
+    // Turned away: nobody looked.
+    assert!(!e.state.health.watched(now()));
     assert_eq!(json(&r)["error"], "token required");
     // A session cookie or Basic auth is no substitute.
     let admin = e.session("Admin", "admin").await;
@@ -169,6 +171,8 @@ async fn status_api_wants_a_token_from_the_lan() {
     assert_eq!(v["problems"], serde_json::json!(["starting"]));
     assert_eq!(v["verdict"], "stale");
     assert!(v["as_of"].is_null() && v["pools"] == serde_json::json!([]));
+    assert!(v["slow_as_of"].is_null());
+    assert!(e.state.health.watched(now()));
     let (_, rec) = e.state.db.api_tokens().unwrap().pop().unwrap();
     assert_eq!(
         (rec.last_ip.as_deref(), rec.last_used.is_some()),
@@ -196,6 +200,7 @@ async fn status_reports_the_snapshot() {
     );
     assert_eq!(v["problems"], serde_json::json!([]));
     assert!(v["as_of"].as_i64().unwrap() > 0);
+    assert_eq!(v["slow_as_of"], v["as_of"]);
     assert_eq!(v["sources"]["pools"]["state"], "ok");
     assert_eq!(v["sources"]["datasets"]["state"], "absent");
     assert_eq!(v["sources"]["smart"]["state"], "ok");

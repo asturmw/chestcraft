@@ -44,7 +44,7 @@ fn healthy() -> Snapshot {
         .unwrap(),
     );
     s.datasets = Probe::Ok(
-        zfs::parse(&fixture("zfs-list.json"), &fixture("zfs-snapshots.json"))
+        zfs::parse(&fixture("zfs-list.json"), &fixture("zfs-snapshots.txt"))
             .unwrap()
             .into_iter()
             .map(|ds| DatasetInfo {

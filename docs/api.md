@@ -65,7 +65,8 @@ or removed; anything else gets a new version and URL.
   "healthy": true,             // /healthz would answer 200
   "problems": [],              // /healthz words: "starting", "db", "monitor", "collector"
   "verdict": "ok",             // dashboard verdict: ok, warning, critical, stale
-  "as_of": 1762447990,         // newest snapshot; null before the first one
+  "as_of": 1762447990,         // newest snapshot (one a minute); null before the first one
+  "slow_as_of": 1762447990,    // its slow parts: pool sizes, "datasets", the counts in "app"
   "sources": {                 // empty before the first snapshot
     "pools":    { "state": "ok" },              // ok, absent (no ZFS), failed (+ "error")
     "datasets": { "state": "ok" },
@@ -125,6 +126,15 @@ or removed; anything else gets a new version and URL.
       "last_ok": 1762400000, "last_error": null, "last_error_at": null } ]
 }
 ```
+
+**How old the numbers are.** A snapshot is taken every minute. Pool states, error counters
+and scans, md arrays, disks and the host are read for each one. Pool sizes (`size`, `alloc`,
+`free`, `capacity`, `frag`), `datasets`, and in `app` the transfers, shares, failed sign-ins
+and agent calls cost more to read: every 5 minutes, or every minute while somebody looks
+(this API, the dashboard or an MCP health tool was asked in the last 3 minutes).
+`slow_as_of` is when they were read. A first call after a quiet time can therefore show them
+up to 5 minutes old; it also starts a new snapshot in the background, so a second call a few
+seconds later has fresh ones.
 
 Sections for hardware the machine doesn't have are empty lists. A watchdog that wants one
 answer reads `healthy` (can chestcraft be trusted to alert?) and `verdict` (does it see a

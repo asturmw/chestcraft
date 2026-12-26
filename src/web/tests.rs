@@ -3956,6 +3956,7 @@ async fn dashboard_is_for_the_admin_and_shows_what_the_machine_has() {
         .get_h("/.cc/admin/dashboard", &[("cookie", &admin.cookie)])
         .await;
     assert_eq!(r.status, StatusCode::OK);
+    assert!(e.state.health.watched(now()));
     let t = r.text();
     for want in [
         "data-verdict=\"critical\"",

@@ -1,5 +1,7 @@
 //! The health monitor: a snapshot of the machine every minute, alert rules over it, and
 //! messages to the alert channels; one reading per hour for the charts; the weekly digest.
+//! Pages and tools that show the snapshot call [`Monitor::watch`]: while somebody looks, the
+//! slow parts are read every minute too, else every five.
 //! Events from requests (an admin signing in from a new address, a share slowed down by
 //! wrong passwords, public uploads) go out through [`raise`]. A database heartbeat every
 //! minute and the age of the newest snapshot feed `/healthz` ([`Monitor::problems`]).
@@ -10,6 +12,7 @@ use crate::health::alerts::{
     self, Active, Baseline, Change, Cooldowns, Event, LogEntry, Msg, Severity,
 };
 use crate::health::history::{self, Activity, Sample};
+use crate::health::storage::{System, older_than};
 use crate::health::{self, Roots, Snapshot};
 use crate::i18n::Lang;
 use crate::notify::{Level, Message};
@@ -22,6 +25,14 @@ use std::time::Duration;
 
 const INTERVAL: Duration = Duration::from_secs(60);
 const LOG_KEEP_SECS: i64 = 365 * 86_400;
+/// Somebody is looking for this long after the last request for the snapshot (the dashboard
+/// asks again every 30 seconds).
+const WATCH_SECS: i64 = 3 * 60;
+/// When somebody starts looking and the slow parts are older than this, a snapshot is taken
+/// at once, and never two within this time.
+const EARLY_SECS: i64 = 60;
+/// Activity readings are at least this far apart: rates over a few seconds are noise.
+const ACTIVITY_MIN_SECS: i64 = 30;
 /// How long the per-minute activity readings stay in memory.
 pub const RECENT_SECS: i64 = 86_400;
 /// After a start, `/healthz` says "starting" (not "db"/"monitor") this long while the first
@@ -59,17 +70,29 @@ impl Problem {
     }
 }
 
+/// Active alerts and counter baselines, by key.
+type AlertState = (BTreeMap<String, Active>, BTreeMap<String, Baseline>);
+
 pub struct Monitor {
     latest: RwLock<Option<Arc<Snapshot>>>,
+    /// The active alerts as stored in the database; only [`apply`] changes them.
     active: RwLock<BTreeMap<String, Active>>,
+    /// The stored counter baselines; None until the stored state was read.
+    baselines: Mutex<Option<BTreeMap<String, Baseline>>>,
     history: RwLock<Arc<Vec<(i64, Sample)>>>,
     /// The machine's activity per minute, last day, oldest first (not stored: after a
     /// restart the dashboard falls back to the hourly means).
     recent: RwLock<Arc<Vec<(i64, Activity)>>>,
     /// The activity counters of the previous reading and when it was taken.
     counters_prev: Mutex<Option<(i64, crate::health::host::Counters)>>,
-    arc_prev: Mutex<Option<(u64, u64)>>,
     last_hour: Mutex<i64>,
+    /// What a snapshot takes over from the one before.
+    cache: tokio::sync::Mutex<health::Cache>,
+    /// When somebody last asked for the snapshot; 0 = nobody yet.
+    watched: AtomicI64,
+    /// When the last early snapshot was taken.
+    early: AtomicI64,
+    wake: tokio::sync::Notify,
     /// When the server started.
     started: AtomicI64,
     /// Time of the last good database heartbeat; 0 = none yet.
@@ -83,11 +106,15 @@ impl Default for Monitor {
         Monitor {
             latest: RwLock::new(None),
             active: RwLock::new(BTreeMap::new()),
+            baselines: Mutex::new(None),
             history: RwLock::new(Arc::new(Vec::new())),
             recent: RwLock::new(Arc::new(Vec::new())),
             counters_prev: Mutex::new(None),
-            arc_prev: Mutex::new(None),
             last_hour: Mutex::new(0),
+            cache: Default::default(),
+            watched: AtomicI64::new(0),
+            early: AtomicI64::new(0),
+            wake: tokio::sync::Notify::new(),
             started: AtomicI64::new(super::now()),
             db_ok: AtomicI64::new(0),
             cooldowns: Cooldowns::default(),
@@ -96,7 +123,67 @@ impl Default for Monitor {
     }
 }
 
+/// Is an early snapshot worth it for somebody who looks at `now`? `slow_taken` is when the
+/// slow parts on show were read, `early` when the last early snapshot was taken. Before the
+/// first snapshot there is nothing to hurry: it is on its way.
+fn early_due(slow_taken: Option<i64>, early: i64, now: i64) -> bool {
+    slow_taken.is_some_and(|t| older_than(t, now, EARLY_SECS)) && older_than(early, now, EARLY_SECS)
+}
+
 impl Monitor {
+    /// Somebody looks at the snapshot: read all of it every minute for a while. If the slow
+    /// parts are old, the next snapshot is taken right away; the caller doesn't wait for it.
+    pub fn watch(&self, now: i64) {
+        self.watched.store(now, Ordering::Relaxed);
+        if self.early_due(now) {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Did somebody look in the last minutes?
+    pub fn watched(&self, now: i64) -> bool {
+        !older_than(self.watched.load(Ordering::Relaxed), now, WATCH_SECS)
+    }
+
+    fn early_due(&self, now: i64) -> bool {
+        early_due(
+            self.latest().map(|s| s.slow_taken),
+            self.early.load(Ordering::Relaxed),
+            now,
+        )
+    }
+
+    /// Wait for the next snapshot's time: a minute, or less when somebody starts looking.
+    async fn next_round(&self) {
+        let minute = tokio::time::sleep(INTERVAL);
+        tokio::pin!(minute);
+        loop {
+            tokio::select! {
+                _ = &mut minute => return,
+                _ = self.wake.notified() => {
+                    // The call may be from before the snapshot that was just taken.
+                    let now = super::now();
+                    if self.early_due(now) {
+                        self.early.store(now, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The active alerts and baselines as stored; the database is read only the first time.
+    fn alert_state(&self, db: &crate::db::Db) -> Result<AlertState, crate::db::DbError> {
+        let mut baselines = self.baselines.lock().unwrap();
+        if let Some(b) = &*baselines {
+            return Ok((self.active.read().unwrap().clone(), b.clone()));
+        }
+        let (a, b): AlertState = db.alert_state()?;
+        *self.active.write().unwrap() = a.clone();
+        *baselines = Some(b.clone());
+        Ok((a, b))
+    }
+
     pub fn latest(&self) -> Option<Arc<Snapshot>> {
         self.latest.read().unwrap().clone()
     }
@@ -141,18 +228,22 @@ impl Monitor {
         let now = snap.taken;
         let reading = {
             let mut prev = self.counters_prev.lock().unwrap();
+            // An early snapshot: the next one covers the time.
+            if prev
+                .as_ref()
+                .is_some_and(|(t, _)| !older_than(*t, now, ACTIVITY_MIN_SECS))
+            {
+                return;
+            }
             let r = Activity::reading(&snap.host, prev.as_ref().map(|(t, c)| (c, now - *t)));
             *prev = Some((now, snap.host.counters));
             r
         };
         let mut w = self.recent.write().unwrap();
-        let mut v: Vec<(i64, Activity)> = w
-            .iter()
-            .filter(|(t, _)| now - t < RECENT_SECS && *t < now)
-            .cloned()
-            .collect();
+        // In place, unless a page is just drawing it.
+        let v = Arc::make_mut(&mut *w);
+        v.retain(|(t, _)| now - t < RECENT_SECS && *t < now);
         v.push((now, reading));
-        *w = Arc::new(v);
     }
 
     pub fn started(&self) -> i64 {
@@ -289,17 +380,19 @@ pub fn raise(st: &super::AppState, key: &str, cooldown: i64, severity: Severity,
 /// Evaluate `snap`, store the outcome, and return what to send. Blocking.
 pub fn apply(st: &super::AppState, snap: &Snapshot) -> Result<Vec<Change>, crate::db::DbError> {
     let now = snap.taken;
-    let (mut active, mut baselines): (BTreeMap<String, Active>, BTreeMap<String, Baseline>) =
-        st.db.alert_state()?;
-    let (active0, baselines0) = (active.clone(), baselines.clone());
+    // Copies, no locks held: a rule that crashes must not take the next rounds with it.
+    let (active0, baselines0) = st.health.alert_state(&st.db)?;
+    let (mut active, mut baselines) = (active0.clone(), baselines0.clone());
     let findings = alerts::evaluate(snap, &st.cfg.alerts, &active, &mut baselines, now);
     let changes = alerts::step(&mut active, findings, now);
     let log: Vec<LogEntry> = changes.iter().map(|c| c.log_entry(now)).collect();
-    // Most minutes nothing changes: skip the (synced) write then.
+    // Most minutes nothing changes: skip the (synced) write then. If it fails, memory keeps
+    // the stored state, and the next round finds the same changes again.
     if !log.is_empty() || active != active0 || baselines != baselines0 {
         st.db.put_alert_state(&active, &baselines, &log)?;
+        *st.health.active.write().unwrap() = active;
+        *st.health.baselines.lock().unwrap() = Some(baselines);
     }
-    *st.health.active.write().unwrap() = active;
 
     st.health.record_activity(snap);
     let hour = history::hour_of(now);
@@ -337,18 +430,16 @@ pub fn apply(st: &super::AppState, snap: &Snapshot) -> Result<Vec<Change>, crate
 
 /// One round: read the machine, evaluate, notify.
 pub async fn tick(st: &Shared) {
-    let arc_prev = *st.health.arc_prev.lock().unwrap();
     let snap = health::gather(
         &st.cfg,
-        st.db.clone(),
+        &st.db,
         &st.volumes,
         &st.health.roots,
-        arc_prev,
+        &System,
+        &mut *st.health.cache.lock().await,
+        st.health.watched(super::now()),
     )
     .await;
-    if let Some(a) = snap.host.arc {
-        *st.health.arc_prev.lock().unwrap() = Some((a.hits, a.misses));
-    }
     let snap = Arc::new(snap);
     let (st2, s2) = (st.clone(), snap.clone());
     let changes = tokio::task::spawn_blocking(move || apply(&st2, &s2)).await;
@@ -512,15 +603,12 @@ pub fn spawn(st: Shared) {
             let since = super::now() - history::KEEP_SECS;
             let st2 = st.clone();
             let loaded = tokio::task::spawn_blocking(move || {
-                let active = st2.db.alert_state::<Active, Baseline>().map(|(a, _)| a);
-                let history = st2.db.history::<Sample>(since);
-                (active, history)
+                // If this fails, the first round tries again.
+                let _ = st2.health.alert_state(&st2.db);
+                st2.db.history::<Sample>(since)
             })
             .await;
-            if let Ok((active, history)) = loaded {
-                if let Ok(a) = active {
-                    *st.health.active.write().unwrap() = a;
-                }
+            if let Ok(history) = loaded {
                 match history {
                     Ok(h) => st.health.set_history(h),
                     Err(e) => tracing::warn!("can't read the dashboard history: {e}"),
@@ -528,7 +616,7 @@ pub fn spawn(st: Shared) {
             }
             loop {
                 tick(&st).await;
-                tokio::time::sleep(INTERVAL).await;
+                st.health.next_round().await;
             }
         });
     }
@@ -571,5 +659,126 @@ mod tests {
         // Sunday exactly at 10:00 → next week.
         let now: Timestamp = "2026-11-08T09:00:00Z".parse().unwrap();
         assert_eq!(secs_until_weekly(sun10, &tz, now), 7 * 86_400);
+    }
+
+    fn state(dir: &std::path::Path) -> super::super::AppState {
+        let cfg = crate::config::Config::from_toml_str(&format!(
+            "[server]\npublic_url = \"https://files.example.org\"\n[paths]\nstate_dir = \"{0}\"\ncache_dir = \"{0}\"\n",
+            dir.display()
+        ))
+        .unwrap();
+        let db = crate::db::Db::open(&dir.join("t.redb")).unwrap();
+        let i18n = crate::i18n::I18n::builtin();
+        super::super::AppState::new(cfg, i18n, db, &Default::default())
+    }
+
+    fn broken_pools(taken: i64) -> Snapshot {
+        let mut s = Snapshot::empty(taken);
+        s.pools = health::Probe::Failed("zpool: oops".into());
+        s
+    }
+
+    #[test]
+    fn watching_lasts_three_minutes() {
+        let m = Monitor::default();
+        let now = 1_793_964_000;
+        assert!(!m.watched(now));
+        m.watch(now);
+        assert!(m.watched(now) && m.watched(now + 179));
+        assert!(!m.watched(now + 180));
+        // The clock was set back.
+        assert!(!m.watched(now - 60));
+    }
+
+    #[test]
+    fn early_snapshots_are_rare() {
+        let now = 1_793_964_000;
+        // (slow parts read, last early snapshot) → take one?
+        for (slow, early, want) in [
+            (None, 0, false),
+            (Some(now - 10), 0, false),
+            (Some(now - 59), 0, false),
+            (Some(now - 60), 0, true),
+            (Some(now - 299), 0, true),
+            (Some(now - 299), now - 59, false),
+            (Some(now - 299), now - 60, true),
+        ] {
+            assert_eq!(early_due(slow, early, now), want, "{slow:?} {early}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_look_at_old_data_wakes_the_monitor_once() {
+        let m = Monitor::default();
+        let soon = |ms| Duration::from_millis(ms);
+        let now = super::super::now();
+        let mut s = Snapshot::empty(now);
+        m.set_latest(s.clone());
+        m.watch(now);
+        assert!(
+            tokio::time::timeout(soon(50), m.next_round())
+                .await
+                .is_err()
+        );
+        s.slow_taken = now - 200;
+        m.set_latest(s);
+        m.watch(now);
+        assert!(
+            tokio::time::timeout(soon(5000), m.next_round())
+                .await
+                .is_ok()
+        );
+        // Still old (that reading failed, say): the next one comes in its time.
+        m.watch(now);
+        assert!(
+            tokio::time::timeout(soon(50), m.next_round())
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn alert_state_is_read_once_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(dir.path());
+        let t0 = 1_793_964_000;
+        let changes = apply(&st, &broken_pools(t0)).unwrap();
+        assert!(matches!(&changes[..], [Change::Fired(a)] if a.key == "probe:zpool"));
+        // Memory answers from now on; the database only gets the changes.
+        let none = BTreeMap::<String, Active>::new();
+        let stored = st.db.alert_state::<Active, Baseline>().unwrap();
+        assert!(stored.0.contains_key("probe:zpool"));
+        st.db
+            .put_alert_state::<_, Baseline, LogEntry>(&none, &BTreeMap::new(), &[])
+            .unwrap();
+        assert!(apply(&st, &broken_pools(t0 + 60)).unwrap().is_empty());
+        st.db
+            .put_alert_state::<_, _, LogEntry>(&stored.0, &stored.1, &[])
+            .unwrap();
+        // After a restart the stored alert isn't news, and it can resolve.
+        st.health = Monitor::default();
+        assert!(apply(&st, &broken_pools(t0 + 120)).unwrap().is_empty());
+        assert_eq!(st.health.active().len(), 1);
+        let changes = apply(&st, &Snapshot::empty(t0 + 180)).unwrap();
+        assert!(matches!(&changes[..], [Change::Resolved(_)]));
+        let stored = st.db.alert_state::<Active, Baseline>().unwrap();
+        assert!(stored.0.is_empty() && st.health.active().is_empty());
+    }
+
+    #[test]
+    fn early_snapshots_add_no_activity_reading() {
+        let m = Monitor::default();
+        let t0 = 1_793_964_000;
+        for t in [0, 60, 65, 125] {
+            m.record_activity(&Snapshot::empty(t0 + t));
+        }
+        let times: Vec<i64> = m.recent().iter().map(|(t, _)| t - t0).collect();
+        assert_eq!(times, [0, 60, 125]);
+        // A day later the first ones are gone, and a page's copy stays as it was.
+        let page = m.recent();
+        m.record_activity(&Snapshot::empty(t0 + RECENT_SECS + 60));
+        assert_eq!(page.len(), 3);
+        let times: Vec<i64> = m.recent().iter().map(|(t, _)| t - t0).collect();
+        assert_eq!(times, [125, RECENT_SECS + 60]);
     }
 }

@@ -1,8 +1,19 @@
-//! ZFS pools from `zpool status -j --json-int` and `zpool list -j --json-int` (OpenZFS 2.3+).
+//! ZFS pools from `zpool status -j --json-int` and, for the sizes, `zpool list -j --json-int`
+//! (OpenZFS 2.3+).
 //! Any layout: stripes, mirrors, raidz1–3, draid, special/log/dedup vdevs, cache and spares.
 
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
+
+pub const STATUS_ARGS: &[&str] = &["status", "-j", "--json-int"];
+pub const LIST_ARGS: &[&str] = &[
+    "list",
+    "-j",
+    "--json-int",
+    "-o",
+    "name,size,allocated,free,fragmentation,capacity,health",
+];
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Pool {
@@ -24,6 +35,16 @@ pub struct Pool {
     pub expand: Option<Expand>,
     /// Files with permanent errors.
     pub data_errors: u64,
+}
+
+/// A pool's numbers from `zpool list`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Usage {
+    pub size: u64,
+    pub alloc: u64,
+    pub free: u64,
+    pub frag: Option<u64>,
+    pub capacity: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -196,21 +217,62 @@ fn parse_json(json: &[u8], what: &str) -> Result<Value, String> {
     serde_json::from_slice(trimmed).map_err(|e| format!("{what}: unexpected output ({e})"))
 }
 
-/// Parse `zpool status -j --json-int`, then add sizes from `zpool list -j --json-int -o
-/// name,size,allocated,free,fragmentation,capacity,health`. Pools are sorted by name.
+/// Pools with their sizes, sorted by name.
 pub fn parse(status_json: &[u8], list_json: &[u8]) -> Result<Vec<Pool>, String> {
-    let status = parse_json(status_json, "zpool status")?;
+    let mut pools = parse_status(status_json)?;
+    add_usage(&mut pools, &parse_list(list_json)?);
+    Ok(pools)
+}
+
+/// The output of [`LIST_ARGS`], by pool name.
+pub fn parse_list(list_json: &[u8]) -> Result<BTreeMap<String, Usage>, String> {
     let list = parse_json(list_json, "zpool list")?;
+    let mut out = BTreeMap::new();
+    for (name, l) in list
+        .get("pools")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        let size = num(prop(l, "size")).unwrap_or(0);
+        let alloc = num(prop(l, "allocated")).unwrap_or(0);
+        out.insert(
+            name.clone(),
+            Usage {
+                size,
+                alloc,
+                free: num(prop(l, "free")).unwrap_or(size.saturating_sub(alloc)),
+                frag: num(prop(l, "fragmentation")),
+                capacity: num(prop(l, "capacity"))
+                    .unwrap_or((alloc * 100).checked_div(size).unwrap_or(0)),
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// Fill in the sizes; a pool `usage` doesn't know keeps zeros.
+pub fn add_usage(pools: &mut [Pool], usage: &BTreeMap<String, Usage>) {
+    for p in pools {
+        let u = usage.get(&p.name).copied().unwrap_or_default();
+        p.size = u.size;
+        p.alloc = u.alloc;
+        p.free = u.free;
+        p.frag = u.frag;
+        p.capacity = u.capacity;
+    }
+}
+
+/// The output of [`STATUS_ARGS`]: pools sorted by name, still without sizes.
+pub fn parse_status(status_json: &[u8]) -> Result<Vec<Pool>, String> {
+    let status = parse_json(status_json, "zpool status")?;
     let empty = serde_json::Map::new();
     let pools = status
         .get("pools")
         .and_then(Value::as_object)
         .unwrap_or(&empty);
-    let listed = list.get("pools").and_then(Value::as_object);
     let mut out = Vec::new();
     for (name, p) in pools {
-        let l = listed.and_then(|m| m.get(name));
-        let lp = |key: &str| l.and_then(|l| prop(l, key));
         // The root vdev is named like the pool; its children are the top-level vdevs.
         let root = p
             .get("vdevs")
@@ -243,16 +305,14 @@ pub fn parse(status_json: &[u8], list_json: &[u8]) -> Result<Vec<Pool>, String> 
                 to_reflow: num(s.get("to_reflow")).unwrap_or(0),
                 reflowed: num(s.get("reflowed")).unwrap_or(0),
             });
-        let size = num(lp("size")).unwrap_or(0);
-        let alloc = num(lp("allocated")).unwrap_or(0);
         out.push(Pool {
             name: name.clone(),
             state: text(p.get("state")),
-            size,
-            alloc,
-            free: num(lp("free")).unwrap_or(size.saturating_sub(alloc)),
-            frag: num(lp("fragmentation")),
-            capacity: num(lp("capacity")).unwrap_or((alloc * 100).checked_div(size).unwrap_or(0)),
+            size: 0,
+            alloc: 0,
+            free: 0,
+            frag: None,
+            capacity: 0,
             vdevs: root.map(|r| vdev(r).children).unwrap_or_default(),
             spares: vdev_map(p.get("spares")),
             cache: vdev_map(p.get("l2cache")),

@@ -215,6 +215,9 @@ const CPU_SENSORS: &[(&str, Option<&str>)] = &[
 /// One hwmon device: driver name and its (label, °C) temperatures.
 pub type HwmonDevice = (String, Vec<(Option<String>, f64)>);
 
+/// The temperatures of the CPU's sensors. The other devices are left alone: each reading is a
+/// command to the drive (nvme, drivetemp) or a slow bus transfer (memory, board sensors),
+/// tens of milliseconds together, and nothing here uses them.
 pub fn read_hwmon(sys: &Path) -> Vec<HwmonDevice> {
     let mut out = Vec::new();
     let Ok(dir) = std::fs::read_dir(sys.join("class/hwmon")) else {
@@ -226,6 +229,9 @@ pub fn read_hwmon(sys: &Path) -> Vec<HwmonDevice> {
         let Ok(name) = std::fs::read_to_string(dev.join("name")) else {
             continue;
         };
+        if !CPU_SENSORS.iter().any(|(driver, _)| *driver == name.trim()) {
+            continue;
+        }
         let mut temps = Vec::new();
         for i in 1..=32 {
             let Ok(v) = std::fs::read_to_string(dev.join(format!("temp{i}_input"))) else {
@@ -354,6 +360,24 @@ mod tests {
         assert_eq!(cpu_temp(&intel), Some(44.0));
         assert_eq!(cpu_temp(&[dev("cpu_thermal", &[(None, 61.2)])]), Some(61.2));
         assert_eq!(cpu_temp(&devices[2..]), None);
+    }
+
+    #[test]
+    fn only_cpu_sensors_are_read() {
+        let sys = tempfile::tempdir().unwrap();
+        for (i, (name, temp)) in [("nvme", "45850"), ("coretemp", "44000"), ("jc42", "31000")]
+            .iter()
+            .enumerate()
+        {
+            let d = sys.path().join(format!("class/hwmon/hwmon{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("name"), format!("{name}\n")).unwrap();
+            std::fs::write(d.join("temp1_input"), format!("{temp}\n")).unwrap();
+        }
+        assert_eq!(
+            read_hwmon(sys.path()),
+            [("coretemp".to_string(), vec![(None, 44.0)])]
+        );
     }
 
     #[test]

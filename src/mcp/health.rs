@@ -1,17 +1,26 @@
 //! Health tools (roles in `[mcp] health_roles`): the dashboard's data, read-only, from the
-//! monitor's latest snapshot. Built on the status API document so both stay in step.
+//! monitor's latest snapshot. Built on the status API document so both stay in step. Every
+//! call tells the monitor that somebody looks ([`latest`]).
 
 use super::tools::{Call, Out, ToolError, ToolResult, blocking, time};
+use crate::health::Snapshot;
 use crate::health::alerts::LogEntry;
 use crate::web::monitor::alert_lang;
 use crate::web::status;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// The newest snapshot, for an agent that asked for it.
+fn latest(c: &Call) -> Option<Arc<Snapshot>> {
+    c.st.health.watch(crate::web::now());
+    c.st.health.latest()
+}
 
 /// The status API document (without alert channels) as JSON.
 fn document(c: &Call) -> Value {
     let now = crate::web::now();
-    let snap = c.st.health.latest();
+    let snap = latest(c);
     serde_json::to_value(status::build(&c.st, snap.as_deref(), Vec::new(), now))
         .unwrap_or(Value::Null)
 }
@@ -27,6 +36,14 @@ fn pick(doc: &Value, keys: &[&str]) -> Value {
     Value::Object(out)
 }
 
+/// A time from the document, written out for agents. `slow_as_of`: pool sizes and datasets
+/// can be a few minutes older than the rest.
+fn doc_time(doc: &Value, key: &str) -> Value {
+    doc.get(key)
+        .and_then(Value::as_i64)
+        .map_or(Value::Null, time)
+}
+
 fn no_data() -> ToolError {
     ToolError::new(
         "no_data",
@@ -39,7 +56,14 @@ pub fn summary(c: &Call) -> ToolResult {
     let mut v = pick(
         &doc,
         &[
-            "verdict", "as_of", "problems", "alerts", "pools", "md", "host",
+            "verdict",
+            "as_of",
+            "slow_as_of",
+            "problems",
+            "alerts",
+            "pools",
+            "md",
+            "host",
         ],
     );
     let now = crate::web::now();
@@ -47,10 +71,8 @@ pub fn summary(c: &Call) -> ToolResult {
         .get("as_of")
         .and_then(Value::as_i64)
         .map_or(Value::Null, |t| json!(now - t));
-    v["as_of"] = doc
-        .get("as_of")
-        .and_then(Value::as_i64)
-        .map_or(Value::Null, time);
+    v["as_of"] = doc_time(&doc, "as_of");
+    v["slow_as_of"] = doc_time(&doc, "slow_as_of");
     // Disks in short; the disk tool has the details.
     v["disks"] = Value::Array(
         doc.get("disks")
@@ -109,7 +131,7 @@ pub struct NameArgs {
 }
 
 pub fn pool(c: &Call, a: NameArgs) -> ToolResult {
-    let snap = c.st.health.latest().ok_or_else(no_data)?;
+    let snap = latest(c).ok_or_else(no_data)?;
     let pools = snap.pools.ok().ok_or_else(|| {
         ToolError::new(
             "no_data",
@@ -128,6 +150,7 @@ pub fn pool(c: &Call, a: NameArgs) -> ToolResult {
         })?;
     let mut v = serde_json::to_value(p).unwrap_or(Value::Null);
     v["as_of"] = time(snap.taken);
+    v["slow_as_of"] = time(snap.slow_taken);
     Ok(Out::json(v))
 }
 
@@ -149,10 +172,7 @@ pub fn disk(c: &Call, a: NameArgs) -> ToolResult {
     match found {
         Some(d) => {
             let mut d = d.clone();
-            d["as_of"] = doc
-                .get("as_of")
-                .and_then(Value::as_i64)
-                .map_or(Value::Null, time);
+            d["as_of"] = doc_time(&doc, "as_of");
             Ok(Out::json(d))
         }
         None if c.st.health.latest().is_none() => Err(no_data()),
@@ -175,7 +195,8 @@ pub fn datasets(c: &Call) -> ToolResult {
         return Err(no_data());
     }
     Ok(Out::json(json!({
-        "as_of": doc.get("as_of").and_then(Value::as_i64).map_or(Value::Null, time),
+        "as_of": doc_time(&doc, "as_of"),
+        "slow_as_of": doc_time(&doc, "slow_as_of"),
         "datasets": doc.get("datasets"),
     })))
 }
