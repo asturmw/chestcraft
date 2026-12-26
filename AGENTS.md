@@ -81,8 +81,9 @@ as the user that owns `state_dir`.
   under it, so the kernel stops symlink escapes. Blocking fs calls run in `spawn_blocking`.
 - **Volume URLs** carry the web UI (GET) and WebDAV (other methods, `src/dav/`) on the same
   paths. `/.cc/…` is the app's own namespace, `/s/<id>` share links.
-- **Background work:** `web/monitor.rs` takes a health snapshot every minute and runs the
-  alert rules (`health/alerts.rs`) → `notify/`; `web/jobs.rs` runs the daily trash purge,
+- **Background work:** `web/monitor.rs` takes a health snapshot every minute (the slow parts
+  every five, or every minute while somebody looks: `Monitor::watch`) and runs the alert
+  rules (`health/alerts.rs`) → `notify/`; `web/jobs.rs` runs the daily trash purge,
   upload sweep and state backup at `trash.purge_at`.
 - **MCP** (`src/mcp/`): own listener (`[mcp] listen`), LAN only, agent accounts with
   bearer tokens; tools reuse the same `fs` primitives and permission checks as web/WebDAV.
@@ -108,7 +109,7 @@ as the user that owns `state_dir`.
 | Thumbnails + viewer | `fs/thumbs/`, `fs/filetype.rs`, `web/preview.rs` |
 | Shares, public uploads | `shares/`, `web/share.rs` (visitors), `web/shares.rs` (owners, also the share dialog's JSON), `web/public.rs`, `web/guest.rs` |
 | WebDAV | `dav/` |
-| Health sources | `health/` (zpool, zfs, mdstat, disks, smart, host, history) |
+| Health sources | `health/` (zpool, zfs, mdstat, disks, smart, host, history); what runs when, and what is kept between readings: `health/storage.rs` |
 | Alerts, channels | `health/alerts.rs`, `notify/` |
 | Dashboard, activity charts, status API | `web/dashboard.rs`, `web/activity.rs`, `web/charts.rs`, `web/status.rs`; activity readings `health/host.rs` (counters) → `health/history.rs` (`Activity`) → `web/monitor.rs` (per minute, a day, in memory; hourly means in the samples) |
 | Preferences, skins, backgrounds | `appearance/`, `web/account.rs` |

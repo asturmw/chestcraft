@@ -19,7 +19,9 @@
   const rowMenu = $('row-menu');
   const shareHint = $('share-hint');
   const rows = [...browser.querySelectorAll('[data-js="row"]')];
-  const pick = (row) => row.querySelector('[data-js="pick"]');
+  // The checkboxes, looked up once: every click asks for all of them, in folders of 2,000.
+  const picks = new Map(rows.map((r) => [r, r.querySelector('[data-js="pick"]')]));
+  const pick = (row) => picks.get(row);
 
   const fill = (tpl, args) => tpl.replace(/\{(\w+)\}/g, (m, k) => (k in args ? args[k] : m));
 
@@ -91,7 +93,8 @@
   }
 
   function selectOnly(list) {
-    for (const r of rows) pick(r).checked = list.includes(r);
+    const on = new Set(list);
+    for (const r of rows) pick(r).checked = on.has(r);
     update();
   }
 
