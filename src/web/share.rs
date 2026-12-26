@@ -414,7 +414,8 @@ async fn content(
                 return Redirect::permanent(&format!("{raw_path}/{suffix}")).into_response();
             }
             if *method != Method::POST && q.has("du") {
-                return files::du_response(st, &ctx, vol, abs, false).await;
+                let each = q.get("du") == Some("each");
+                return files::du_response(st, &ctx, vol, abs, false, each).await;
             }
             let (op, only) = if *method == Method::POST {
                 let Ok(bytes) = axum::body::to_bytes(body, MAX_FORM).await else {

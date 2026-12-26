@@ -353,13 +353,18 @@ impl VolumeRoot {
         self.known.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The names of the folders in a directory (no dot-names), sorted naturally, at most
-    /// `cap` of them: the sidebar's folder tree.
-    pub fn subdirs(&self, rel: &RelPath, cap: usize) -> io::Result<Arc<Vec<String>>> {
+    /// The names of the folders in a directory (dot-names only with `include_hidden`),
+    /// sorted naturally, at most `cap` of them: the sidebar's folder tree.
+    pub fn subdirs(
+        &self,
+        rel: &RelPath,
+        include_hidden: bool,
+        cap: usize,
+    ) -> io::Result<Arc<Vec<String>>> {
         let dirfd = self.open_dir(rel)?;
         // Taken before reading: a change meanwhile gives the folder another state.
         let meta = Self::meta(&dirfd)?;
-        let state = folder_state(&meta, false, cap);
+        let state = folder_state(&meta, include_hidden, cap);
         if let Some(names) = self.known().subdirs.get(&state) {
             return Ok(names.clone());
         }
@@ -368,7 +373,7 @@ impl VolumeRoot {
         let mut followed = false;
         while let Some(ent) = dir.read() {
             let ent = ent?;
-            if self.shown_kind(&dirfd, rel, &ent, false, &mut followed) == Some(true) {
+            if self.shown_kind(&dirfd, rel, &ent, include_hidden, &mut followed) == Some(true) {
                 out.push(ent.file_name().to_string_lossy().into_owned());
             }
         }
@@ -466,11 +471,11 @@ mod tests {
         symlink(outside.path(), root.join("Escape")).unwrap();
         let v = volume(root);
         assert_eq!(
-            *v.subdirs(&RelPath::root(), 10).unwrap(),
+            *v.subdirs(&RelPath::root(), false, 10).unwrap(),
             ["Archiv 9", "Archiv 10", "Link", "Werkstatt"]
         );
         assert_eq!(
-            *v.subdirs(&RelPath::root(), 2).unwrap(),
+            *v.subdirs(&RelPath::root(), false, 2).unwrap(),
             ["Archiv 9", "Archiv 10"]
         );
         let listed = v.list(&RelPath::root(), false).unwrap().len();
@@ -499,7 +504,7 @@ mod tests {
             let meta = v.stat(&p("a")).unwrap();
             (
                 v.count(&p("a"), &meta, false, 100).unwrap(),
-                v.subdirs(&p("a"), 100).unwrap().len(),
+                v.subdirs(&p("a"), false, 100).unwrap().len(),
             )
         };
         let remembered = || {

@@ -16,6 +16,7 @@ use crate::fs::zipstream::listed_name;
 use rustix::fs::{AtFlags, Dir, DirEntry, FileType, Mode, OFlags, openat, statat};
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
+use std::time::Instant;
 
 pub struct TreeSpec {
     pub include_hidden: bool,
@@ -238,10 +239,30 @@ pub struct Usage {
     pub complete: bool,
 }
 
+impl Usage {
+    /// Add what a subfolder holds.
+    fn add(&mut self, sub: &Usage) {
+        self.bytes += sub.bytes;
+        self.files += sub.files;
+        self.dirs += sub.dirs;
+        self.complete &= sub.complete;
+    }
+}
+
 /// Where [`usage`] stops, so a huge folder can't keep a request busy.
-pub struct UsageLimits {
+pub struct UsageLimits<'a> {
     pub max_entries: u64,
-    pub deadline: std::time::Instant,
+    pub deadline: Instant,
+    /// Asked now and then: does nobody wait for the answer any more?
+    pub stop: &'a dyn Fn() -> bool,
+}
+
+/// What [`usage`] remembers about folders it met, so a folder's sum and the sums of its
+/// subfolders cost one walk together. Times are when the oldest part was read.
+pub trait Subtotals {
+    fn known(&self, folder: &Meta) -> Option<(Instant, Usage)>;
+    /// `depth`: levels below the folder that was asked for.
+    fn keep(&self, folder: &Meta, depth: u32, read: Instant, sum: Usage);
 }
 
 /// Add up the files under `base`, with the tree's walk rules (no symlinks, no internal
@@ -251,59 +272,93 @@ pub fn usage(
     base: &RelPath,
     include_hidden: bool,
     limits: &UsageLimits,
+    memo: &dyn Subtotals,
 ) -> io::Result<Usage> {
-    let mut u = Usage::default();
-    u.complete = add_up(&vol.open_dir(base)?, include_hidden, limits, &mut u)?;
-    Ok(u)
+    let mut sum = Sum {
+        include_hidden,
+        limits,
+        memo,
+        seen: 0,
+        read: Instant::now(),
+    };
+    sum.folder(&vol.open_dir(base)?, 0)
 }
 
-/// Like `visit`, without names and order, which a sum doesn't need. False at the limits.
-fn add_up(
-    dirfd: &OwnedFd,
+/// Like `visit`, without names and order, which a sum doesn't need.
+struct Sum<'a> {
     include_hidden: bool,
-    limits: &UsageLimits,
-    u: &mut Usage,
-) -> io::Result<bool> {
-    let mut subs = Vec::new();
-    let mut dir = Dir::read_from(dirfd)?;
-    while let Some(ent) = dir.read() {
-        let ent = ent?;
-        if listed_name(&ent, include_hidden, None).is_none() {
-            continue;
+    limits: &'a UsageLimits<'a>,
+    memo: &'a dyn Subtotals,
+    seen: u64,
+    /// When the oldest part of the current folder's sum was read.
+    read: Instant,
+}
+
+impl Sum<'_> {
+    fn folder(&mut self, dirfd: &OwnedFd, depth: u32) -> io::Result<Usage> {
+        // Taken before reading: a change meanwhile gives the folder another ctime.
+        let meta = VolumeRoot::meta(dirfd)?;
+        if let Some((read, known)) = self.memo.known(&meta) {
+            self.read = self.read.min(read);
+            return Ok(known);
         }
-        let kind = kind_of(dirfd, &ent);
-        if !matches!(kind, Some(FileType::Directory | FileType::RegularFile)) {
-            continue;
+        let outer = std::mem::replace(&mut self.read, Instant::now());
+        let u = self.read_folder(dirfd, depth)?;
+        if u.complete {
+            self.memo.keep(&meta, depth, self.read, u);
         }
-        let seen = u.files + u.dirs;
-        if seen >= limits.max_entries
-            || (seen.is_multiple_of(256) && std::time::Instant::now() >= limits.deadline)
-        {
-            return Ok(false);
-        }
-        if kind == Some(FileType::Directory) {
-            u.dirs += 1;
-            subs.push(ent.file_name().to_owned());
-        } else if let Ok(st) = statat(dirfd, ent.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
-            u.files += 1;
-            u.bytes += Meta::from_stat(&st).size;
-        }
+        self.read = self.read.min(outer);
+        Ok(u)
     }
-    drop(dir);
-    for name in subs {
-        match open_sub(dirfd, name.as_c_str()) {
-            Ok(sub) => {
-                if !add_up(&sub, include_hidden, limits, u)? {
-                    return Ok(false);
+
+    fn read_folder(&mut self, dirfd: &OwnedFd, depth: u32) -> io::Result<Usage> {
+        let mut u = Usage {
+            complete: true,
+            ..Usage::default()
+        };
+        let mut subs = Vec::new();
+        let mut dir = Dir::read_from(dirfd)?;
+        while let Some(ent) = dir.read() {
+            let ent = ent?;
+            if listed_name(&ent, self.include_hidden, None).is_none() {
+                continue;
+            }
+            let kind = kind_of(dirfd, &ent);
+            if !matches!(kind, Some(FileType::Directory | FileType::RegularFile)) {
+                continue;
+            }
+            if self.seen >= self.limits.max_entries
+                || (self.seen.is_multiple_of(256)
+                    && (Instant::now() >= self.limits.deadline || (self.limits.stop)()))
+            {
+                u.complete = false;
+                return Ok(u);
+            }
+            self.seen += 1;
+            if kind == Some(FileType::Directory) {
+                subs.push(ent.file_name().to_owned());
+            } else if let Ok(st) = statat(dirfd, ent.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
+                u.files += 1;
+                u.bytes += Meta::from_stat(&st).size;
+            }
+        }
+        drop(dir);
+        for name in subs {
+            let sub = match open_sub(dirfd, name.as_c_str()) {
+                Ok(sub) => sub,
+                Err(e) => {
+                    tracing::warn!("folder size: skipping {name:?}: {e}");
+                    continue;
                 }
-            }
-            Err(e) => {
-                u.dirs -= 1;
-                tracing::warn!("folder size: skipping {name:?}: {e}");
+            };
+            u.dirs += 1;
+            u.add(&self.folder(&sub, depth + 1)?);
+            if !u.complete {
+                break;
             }
         }
+        Ok(u)
     }
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -400,6 +455,61 @@ mod tests {
         );
     }
 
+    struct Forgetful;
+    impl Subtotals for Forgetful {
+        fn known(&self, _: &Meta) -> Option<(Instant, Usage)> {
+            None
+        }
+        fn keep(&self, _: &Meta, _: u32, _: Instant, _: Usage) {}
+    }
+
+    /// Sums of subfolders are kept with the time their oldest part was read, and used.
+    #[test]
+    fn usage_builds_on_what_is_known() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        #[derive(Default)]
+        struct Memo(RefCell<HashMap<u64, (u32, Instant, Usage)>>);
+        impl Subtotals for Memo {
+            fn known(&self, m: &Meta) -> Option<(Instant, Usage)> {
+                self.0.borrow().get(&m.ino).map(|(_, at, u)| (*at, *u))
+            }
+            fn keep(&self, m: &Meta, depth: u32, at: Instant, u: Usage) {
+                self.0.borrow_mut().insert(m.ino, (depth, at, u));
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::create_dir_all(root.join("c")).unwrap();
+        std::fs::write(root.join("a/one"), vec![0u8; 100]).unwrap();
+        std::fs::write(root.join("a/b/two"), vec![0u8; 20]).unwrap();
+        std::fs::write(root.join("c/three"), vec![0u8; 5]).unwrap();
+        let v = vol(root);
+        let memo = Memo::default();
+        let far = UsageLimits {
+            max_entries: 1000,
+            deadline: Instant::now() + std::time::Duration::from_secs(60),
+            stop: &|| false,
+        };
+        let sum = |rel: &str| usage(&v, &RelPath::parse(rel).unwrap(), false, &far, &memo).unwrap();
+        assert_eq!(sum("a").bytes, 120);
+        let ino = |rel: &str| v.stat(&RelPath::parse(rel).unwrap()).unwrap().ino;
+        let (depth, first, _) = memo.0.borrow()[&ino("a/b")];
+        assert_eq!(depth, 1);
+
+        // The whole: "a" isn't read again (it would hold more), "c" is.
+        std::fs::write(root.join("a/b/late"), vec![0u8; 1000]).unwrap();
+        let all = usage(&v, &RelPath::default(), false, &far, &memo).unwrap();
+        assert_eq!((all.bytes, all.files, all.dirs), (125, 3, 3));
+        let kept = memo.0.borrow();
+        let read = |rel: &str| kept[&ino(rel)].1;
+        let whole = kept[&v.stat(&RelPath::default()).unwrap().ino].1;
+        // As old as its oldest part; what was read afresh is newer.
+        assert_eq!(whole, read("a"));
+        assert!(read("a") <= first && read("c") > read("a"));
+    }
+
     #[test]
     fn usage_adds_up_like_the_tree() {
         let tmp = tempfile::tempdir().unwrap();
@@ -414,9 +524,13 @@ mod tests {
         let v = vol(root);
         let far = UsageLimits {
             max_entries: 1000,
-            deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            deadline: Instant::now() + std::time::Duration::from_secs(60),
+            stop: &|| false,
         };
-        let u = usage(&v, &RelPath::default(), false, &far).unwrap();
+        let usage = |rel: &RelPath, hidden, limits: &UsageLimits| {
+            super::usage(&v, rel, hidden, limits, &Forgetful).unwrap()
+        };
+        let u = usage(&RelPath::default(), false, &far);
         assert_eq!(
             u,
             Usage {
@@ -426,15 +540,15 @@ mod tests {
                 complete: true
             }
         );
-        let u = usage(&v, &RelPath::default(), true, &far).unwrap();
+        let u = usage(&RelPath::default(), true, &far);
         assert_eq!((u.bytes, u.files), (123, 3));
         let a = RelPath::parse("a").unwrap();
-        assert_eq!(usage(&v, &a, false, &far).unwrap().bytes, 120);
+        assert_eq!(usage(&a, false, &far).bytes, 120);
         let tight = UsageLimits {
             max_entries: 2,
             ..far
         };
-        let u = usage(&v, &RelPath::default(), false, &tight).unwrap();
+        let u = usage(&RelPath::default(), false, &tight);
         assert!(!u.complete);
         assert!(u.files + u.dirs <= 2);
     }

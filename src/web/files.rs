@@ -13,8 +13,10 @@
 //! GET  <folder>/?dirs                    its folders (no dot-names), for the move/copy dialogs
 //!   200 {"dirs":["a","b"],"write":true,"move":true}   rights in <folder> itself
 //! GET  /?dirs                            the readable volumes, same shape
-//! GET  <folder>/?du[&hidden=1]           the folder's size, for its row in the parent
+//! GET  <folder>/?du[&hidden=1]           the folder's size
 //!   200 {"bytes":123,"files":4,"dirs":1,"complete":true}   (see web::du)
+//! GET  <folder>/?du=each[&hidden=1]      the sizes of its folders, for their rows
+//!   200 application/x-ndjson, the same per folder with "name"; last, without, its own
 //! GET  /.cc/dl-slots
 //!   200 {"max":4,"free":2}   anonymous: the per-IP download limit and its free slots
 //!   200 {"max":null,"active":1}  signed in: no limit; downloads running from this IP
@@ -351,7 +353,7 @@ pub async fn handle(
             if q.has("dirs") {
                 let listed = {
                     let (vol, rel) = (vol.clone(), rel.clone());
-                    tokio::task::spawn_blocking(move || vol.subdirs(&rel, DIRS_CAP)).await
+                    tokio::task::spawn_blocking(move || vol.subdirs(&rel, false, DIRS_CAP)).await
                 };
                 return match listed {
                     Ok(Ok(names)) => dirs_response(&names, perms),
@@ -360,7 +362,8 @@ pub async fn handle(
             }
             if q.has("du") {
                 let include_hidden = principal.is_admin() && q.get("hidden") == Some("1");
-                return du_response(&st, &ctx, vol, rel, include_hidden).await;
+                let each = q.get("du") == Some("each");
+                return du_response(&st, &ctx, vol, rel, include_hidden, each).await;
             }
             if q.has("tree") {
                 let guard = match download_guard(&st, &principal, &client) {
@@ -1211,16 +1214,26 @@ fn check_selection(only: &[String], include_hidden: bool) -> Result<(), Fail> {
     Ok(())
 }
 
-/// The recursive listing of a folder (or of the selected `only` names in it) as JSON
-/// lines, streamed; `guard` holds the visitor's download slot until it ends.
-/// The folder's size for its row in the parent's listing (see `web::du`).
+/// The folder's size, or with `each` (`?du=each`) the sizes of the folders in it, for their
+/// rows in its listing (see `web::du`).
 pub async fn du_response(
     st: &Shared,
     ctx: &Ctx<'_>,
     vol: Arc<VolumeRoot>,
     rel: RelPath,
     include_hidden: bool,
+    each: bool,
 ) -> Response {
+    if each {
+        return (
+            [
+                (header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            st.folder_sizes.each(vol, rel, include_hidden),
+        )
+            .into_response();
+    }
     match st.folder_sizes.get(vol, rel, include_hidden).await {
         Ok(u) => ([(header::CACHE_CONTROL, "no-store")], Json(u)).into_response(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => fail(ctx, Fail::NotFound),
@@ -1231,6 +1244,8 @@ pub async fn du_response(
     }
 }
 
+/// The recursive listing of a folder (or of the selected `only` names in it) as JSON
+/// lines, streamed; `guard` holds the visitor's download slot until it ends.
 pub fn tree_response(
     vol: Arc<VolumeRoot>,
     rel: RelPath,

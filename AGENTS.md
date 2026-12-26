@@ -92,12 +92,15 @@ as the user that owns `state_dir`.
 | Area | Code |
 |---|---|
 | Config schema + validation | `config/mod.rs` (`deny_unknown_fields`), secrets `config/secrets.rs` |
-| State DB (all tables, one file) | `db/mod.rs` |
+| State DB (all tables, one file); sessions and shares kept in memory until the next write | `db/mod.rs` |
+| Memory allocator of the musl build (per-thread cache) | `alloc.rs` |
 | Accounts, sessions, passwords, backoff, tokens | `auth/` (shared account changes: `auth/accounts.rs`) |
 | Admin accounts page (people, agents, status-API tokens), audit log, app passwords + sessions on the account page | `web/users.rs` |
 | CLI state commands, admin socket | `cli.rs`, `web/adminsock.rs` |
 | Nightly state backup | `backup.rs` (run from `web/jobs.rs`) |
 | Folder listing, list/grid choice, downloads, zip, tree listing, download slots, folder sizes | `web/files.rs`, `web/layout.rs`, `fs/zipstream.rs`, `fs/tree.rs`, `fs/sort.rs`, `web/du.rs` |
+| gzip for pages and JSON (assets are packed in `build.rs`) | `web/compress.rs`, `web/assets.rs` |
+| Streamed bodies (downloads, zip, tree) and their buffers | `web/stream.rs` |
 | Search by name | `web/search.rs`, `web/search_views.rs`, `fs/search.rs` (matcher); walk `fs/tree.rs::walk` (shared with `?tree`, `?du`) |
 | Uploads (chunked, resumable) | `fs/upload.rs`, `web/api.rs`, `assets/upload.js` |
 | Move/copy/new file, no-overwrite renames | `fs/transfer.rs`, `fs/ops.rs`, `fs/names.rs`; JSON API for the UI `web/ops.rs` |
@@ -142,7 +145,13 @@ as the user that owns `state_dir`.
   inside `main.panel` with `assets/provisional.css`. JS hooks are `data-js`; scripts never
   select by class.
 - **DB tables.** A new table is created in `Db::open` and copied in `Db::copy_to`; the backup
-  test compares table lists.
+  test compares table lists. Every write transaction ends with `Db::commit`, never
+  `tx.commit()`: it drops the sessions and shares kept in memory, so a blocked account is out
+  at once.
+- **Fast paths.** Listings, search and downloads run on folders of thousands of files:
+  compare names with `natural_cmp` (no sort keys), stat only what is shown, and add nothing
+  that reads the disk per row without remembering it by the folder's ctime
+  (`fs/volume.rs`, `Known`).
 - **Public repo.** No secrets, real hostnames, IPs, user names or paths. Tests and fixtures
   use fictional data (`example.org`, `192.0.2.0/24`), disk serials anonymized.
   Deployment-specific files go in `deploy/site/` (gitignored).

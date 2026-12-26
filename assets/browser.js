@@ -54,7 +54,7 @@
     // Select mode (phones): while something is selected, the checkboxes show and taps
     // toggle rows instead of opening them; the last item unselected ends it.
     setState(browser, 'select-mode', sel.length > 0);
-    // Folders count once their size is known (?du below).
+    // Folders count once their size is known (folderSizes below).
     const sized = (r) => !r.dataset.dir || r.dataset.du === '1';
     const bytes = sel.reduce((n, r) => n + (sized(r) ? Number(r.dataset.size) || 0 : 0), 0);
     const files = sel.some(sized);
@@ -359,42 +359,43 @@
   addEventListener('pageshow', update);
   update();
 
-  // Folder sizes: the server adds each folder up (?du), two at a time; the item count it
-  // rendered stays as the cell's tooltip.
-  const duRows = rows.filter((r) => r.dataset.dir && $('du', r));
-  const duHidden = ds.hidden === '1' ? '&hidden=1' : '';
-  let duNext = 0;
-  async function duWorker() {
-    while (duNext < duRows.length) {
-      const r = duRows[duNext];
-      duNext += 1;
-      let d = null;
-      try {
-        const res = await fetch(`${encodeURIComponent(r.dataset.name)}/?du${duHidden}`, { headers: { accept: 'application/json' } });
-        if (res.ok) d = await res.json();
-      } catch (e) { d = null; }
-      if (!d || typeof d.bytes !== 'number') continue;
-      const cell = $('du', r);
-      cell.title = cell.textContent.trim();
-      cell.textContent = `${d.complete ? '' : '≥ '}${sizeText(d.bytes)}`;
-      r.dataset.size = String(d.bytes);
-      r.dataset.du = '1';
-      if (pick(r).checked) update();
+  // Folder sizes: the server adds up the folders one after the other (?du=each) and sends
+  // a line for each; the item count it rendered stays as the cell's tooltip. The last line
+  // is the whole folder, for a share's "Download all" when the page came without its size
+  // (a big folder); left out while unknown.
+  async function folderSizes() {
+    const byName = new Map(rows.filter((r) => r.dataset.dir && $('du', r)).map((r) => [r.dataset.name, r]));
+    const whole = document.querySelector('[data-js="dl-all-size"]');
+    const wantWhole = whole && !whole.textContent.trim();
+    if (!byName.size && !wantWhole) return;
+    const res = await fetch(`${location.pathname}?du=each${ds.hidden === '1' ? '&hidden=1' : ''}`);
+    if (!res.ok || !res.body) return;
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let text = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      const lines = (text + value).split('\n');
+      text = lines.pop();
+      let picked = false;
+      for (const d of lines.map((l) => JSON.parse(l))) {
+        const r = byName.get(d.name);
+        if (r) {
+          const cell = $('du', r);
+          cell.title = cell.textContent.trim();
+          cell.textContent = `${d.complete ? '' : '≥ '}${sizeText(d.bytes)}`;
+          r.dataset.size = String(d.bytes);
+          r.dataset.du = '1';
+          picked = picked || pick(r).checked;
+        } else if (!('name' in d) && wantWhole && d.complete) {
+          whole.textContent = fill(whole.dataset.t, { size: sizeText(d.bytes) });
+        }
+      }
+      if (picked) update();
     }
   }
-  // A share's "Download all": the folder's whole size, when the page came without it (a
-  // big folder). Asked after the rows, whose walks it repeats; left out while unknown.
-  async function duAll() {
-    const el = document.querySelector('[data-js="dl-all-size"]');
-    if (!el || el.textContent.trim()) return;
-    let d = null;
-    try {
-      const res = await fetch(`${location.pathname}?du`, { headers: { accept: 'application/json' } });
-      if (res.ok) d = await res.json();
-    } catch (e) { d = null; }
-    if (d && d.complete && typeof d.bytes === 'number') el.textContent = fill(el.dataset.t, { size: sizeText(d.bytes) });
-  }
-  Promise.all(duRows.length ? [duWorker(), duWorker()] : []).then(duAll);
+  // Without them (the page is left, no connection) the rows keep their item counts.
+  folderSizes().catch(() => {});
   window.cc = Object.assign(window.cc || {}, {
     browser: { rows, selected, selectOnly, update, sizeText, items, setState, toggle, askDelete, submit, pick, share },
   });

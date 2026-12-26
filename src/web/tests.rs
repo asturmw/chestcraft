@@ -1372,8 +1372,44 @@ async fn folder_sizes_and_new_folder_json() {
     // hidden=1 counts dot-names for admins only.
     let r = e.get_h("/Medien/Urlaub/?du&hidden=1", &c).await;
     assert_eq!(json(r)["bytes"], 350);
+    // All folders of a listing at once, then the folder itself.
+    e.put("medien/Urlaub/Tag 10/c.jpg", &[0u8; 5]);
+    e.put("medien/Urlaub/Tag 2/d.jpg", &[0u8; 4]);
+    let r = e.get_h("/Medien/Urlaub/?du=each&hidden=1", &c).await;
+    assert_eq!(
+        (r.status, r.header("cache-control")),
+        (StatusCode::OK, "no-store")
+    );
+    assert_eq!(
+        r.header("content-type"),
+        "application/x-ndjson; charset=utf-8"
+    );
+    let lines: Vec<(Option<String>, u64)> = r
+        .text()
+        .lines()
+        .map(|l| {
+            let d: serde_json::Value = serde_json::from_str(l).unwrap();
+            assert_eq!(d["complete"], true);
+            (
+                d.get("name").map(|n| n.as_str().unwrap().to_string()),
+                d["bytes"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    let named = |n: &str, bytes| (Some(n.to_string()), bytes);
+    assert_eq!(
+        lines,
+        [
+            named("Tag 1", 50),
+            named("Tag 2", 4),
+            named("Tag 10", 5),
+            (None, 359)
+        ]
+    );
     // No rights, no size; public volumes answer anonymous visitors.
     assert_ne!(e.get("/Medien/Urlaub/?du").await.status, StatusCode::OK);
+    let r = e.get("/Medien/Urlaub/?du=each").await;
+    assert_ne!(r.status, StatusCode::OK);
     assert_eq!(e.get("/Share/?du").await.status, StatusCode::OK);
     // Folder rows carry the hook the script fills.
     let t = e.get_h("/Medien/", &c).await.text();

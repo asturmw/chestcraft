@@ -110,7 +110,7 @@ pub async fn build(
 
 /// The folders in `dir`; the one named `rest[0]` opens with the next level.
 fn level(vol: &VolumeRoot, dir: &RelPath, href: &str, rest: &[&str], page: bool) -> Vec<TreeNode> {
-    let names = vol.subdirs(dir, LEVEL_CAP).unwrap_or_default();
+    let names = vol.subdirs(dir, false, LEVEL_CAP).unwrap_or_default();
     // The way to the current folder always shows, even past the cap or when hidden.
     let missing = (!names.iter().any(|n| n == rest[0])).then_some(rest[0]);
     names
