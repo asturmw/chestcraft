@@ -106,7 +106,7 @@ as the user that owns `state_dir`.
 | Uploads (chunked, resumable) | `fs/upload.rs`, `web/api.rs`, `assets/upload.js` |
 | Move/copy/new file, no-overwrite renames | `fs/transfer.rs`, `fs/ops.rs`, `fs/names.rs`; JSON API for the UI `web/ops.rs` |
 | Trash | `fs/trash.rs`, `web/trash.rs` |
-| Thumbnails + viewer | `fs/thumbs/`, `fs/filetype.rs`, `web/preview.rs` |
+| Thumbnails + viewer | `fs/thumbs/` (`jpeg.rs`: reduced JPEG decoder, `shrink.rs`: resize while decoding, `raster.rs`: which way a picture takes), `fs/filetype.rs`, `web/preview.rs` |
 | Shares, public uploads | `shares/`, `web/share.rs` (visitors), `web/shares.rs` (owners, also the share dialog's JSON), `web/public.rs`, `web/guest.rs` |
 | WebDAV | `dav/` |
 | Health sources | `health/` (zpool, zfs, mdstat, disks, smart, host, history); what runs when, and what is kept between readings: `health/storage.rs` |
@@ -164,7 +164,8 @@ as the user that owns `state_dir`.
 Tests sit next to the code (`#[cfg(test)]`). The big ones run the full router against temp
 dirs: `web/tests.rs` (`env()` builds volumes, config, DB and the app; helpers for cookies,
 CSRF, forms, JSON), `web/tests/*.rs`, `mcp/tests.rs`, `fs/thumbs/tests.rs`. Tool output samples
-(zpool, zfs, smartctl JSON) are in `fixtures/`. A change is done when `deploy/release.sh`
+(zpool, zfs, smartctl JSON) are in `fixtures/`. After updating a decoder crate, run the
+fuzz test of the thumbnails by hand (`fs/thumbs/tests/raster.rs`, `fuzz`). A change is done when `deploy/release.sh`
 passes (fmt, clippy `-D warnings`, tests, C-free static build).
 
 ## Common changes

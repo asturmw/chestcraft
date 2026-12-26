@@ -21,7 +21,8 @@ const SEEK: &str = "3";
 const FORMATS: &str = "mov,matroska,webm,avi,asf,flv,mpegts,mpeg,mpegps,ogg,dv,mxf,\
     h264,hevc,m4v,rawvideo,yuv4mpegpipe";
 
-/// One frame as PNG, at most `px` on the longest edge.
+/// One frame as PPM (uncompressed, see [`super::raster::frame`]), at most `px` on the
+/// longest edge.
 pub async fn frame(ffmpeg: &Path, fd: OwnedFd, video: bool, px: u32) -> Result<Vec<u8>> {
     if !ffmpeg.is_file() {
         return Err(ThumbError::Skipped("ffmpeg is not installed"));
@@ -43,8 +44,11 @@ pub async fn frame(ffmpeg: &Path, fd: OwnedFd, video: bool, px: u32) -> Result<V
 async fn run(ffmpeg: &Path, fd: OwnedFd, seek: Option<&str>, px: u32) -> Result<Vec<u8>> {
     let scale = format!("scale='min(iw,{px})':'min(ih,{px})':force_original_aspect_ratio=decrease");
     let mut cmd = Command::new(ffmpeg);
+    // One thread: with more, ffmpeg decodes frames past the wanted one and keeps a set of
+    // buffers per thread, several times the work and memory for the same picture.
     cmd.env_clear()
         .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
+        .args(["-filter_threads", "1", "-threads", "1"])
         .args(["-protocol_whitelist", "file", "-format_whitelist", FORMATS]);
     if let Some(s) = seek {
         cmd.args(["-ss", s]);
@@ -52,8 +56,8 @@ async fn run(ffmpeg: &Path, fd: OwnedFd, seek: Option<&str>, px: u32) -> Result<
     cmd.args(["-i", "file:/proc/self/fd/0"])
         // No -map: ffmpeg's own pick also assembles HEIF tile grids.
         .args(["-frames:v", "1", "-an", "-sn", "-dn"])
-        .args(["-vf", &scale, "-pix_fmt", "rgb24"])
-        .args(["-f", "image2pipe", "-c:v", "png", "pipe:1"])
+        .args(["-vf", &scale, "-pix_fmt", "rgb24", "-threads", "1"])
+        .args(["-f", "image2pipe", "-c:v", "ppm", "pipe:1"])
         .stdin(Stdio::from(fd))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

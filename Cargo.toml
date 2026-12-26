@@ -12,6 +12,7 @@ bitflags = "2.13.2"
 bs58 = "0.5.1"
 bytes = "1.12.1"
 clap = { version = "4.6.7", features = ["derive"] }
+fast_image_resize = "6.2.0"
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 futures-util = "0.3.34"
 getrandom = "0.4.3"
@@ -21,9 +22,12 @@ http-body-util = "0.1.5"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff", "qoi"] }
 ipnet = "2.12.2"
 jiff = "0.2.39"
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 maud = { version = "0.27.0", features = ["axum"] }
+memchr = "2.8.3"
 mime_guess = "2.0.5"
 percent-encoding = "2.3.2"
+png = "0.18.1"
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 quick-xml = "0.42.0"
 rand = "0.10.3"
@@ -44,6 +48,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 unicode-normalization = "0.1.25"
 zip = { version = "9.4.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zune-jpeg = "0.5.19"
 
 [build-dependencies]
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }

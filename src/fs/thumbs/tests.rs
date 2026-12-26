@@ -1,5 +1,7 @@
 //! Thumbnails end to end: open a file, get its thumbnail through the cache.
 
+mod raster;
+
 use super::*;
 use crate::fs::volume::VolumeRoot;
 use image::{DynamicImage, GenericImageView, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
@@ -53,9 +55,8 @@ fn dims(t: &Thumb) -> (u32, u32) {
     image::load_from_memory(&t.bytes).unwrap().dimensions()
 }
 
-/// A JPEG with an EXIF orientation tag (6 = rotate 90° clockwise).
-fn jpeg_with_orientation(img: RgbImage, orientation: u16) -> Vec<u8> {
-    let plain = encode(DynamicImage::ImageRgb8(img), ImageFormat::Jpeg);
+/// The JPEG with an EXIF orientation tag (6 = rotate 90° clockwise).
+fn exif_orientation(plain: &[u8], orientation: u16) -> Vec<u8> {
     let mut tiff = b"II*\0\x08\0\0\0".to_vec();
     tiff.extend(1u16.to_le_bytes());
     tiff.extend(0x0112u16.to_le_bytes());
@@ -104,7 +105,13 @@ async fn exif_orientation_is_applied() {
     let t = setup();
     let p = t.file(
         "portrait.jpg",
-        &jpeg_with_orientation(RgbImage::from_pixel(600, 300, Rgb([10, 10, 10])), 6),
+        &exif_orientation(
+            &encode(
+                RgbImage::from_pixel(600, 300, Rgb([10, 10, 10])).into(),
+                ImageFormat::Jpeg,
+            ),
+            6,
+        ),
     );
     let th = t.thumb(&p, Size::Grid).await.unwrap().unwrap();
     assert_eq!(dims(&th), (240, 480));

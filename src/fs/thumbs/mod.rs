@@ -13,8 +13,10 @@
 
 mod cache;
 mod gcode;
+mod jpeg;
 mod mesh;
 pub(crate) mod raster;
+mod shrink;
 mod svg;
 mod threemf;
 mod video;
@@ -38,6 +40,11 @@ pub const GRID_PX: u32 = 480;
 pub const VIEW_PX: u32 = 2048;
 /// Bumped when a renderer changes, so old cache entries are no longer found.
 const RENDER_VERSION: u32 = 2;
+
+/// Read buffer for image files.
+const READ_AHEAD: usize = 64 << 10;
+/// Larger image files get no thumbnail: some decoders read the whole file into memory.
+const MAX_IMAGE_FILE: u64 = 512 << 20;
 
 pub const FFMPEG: &str = "/usr/bin/ffmpeg";
 
@@ -188,7 +195,7 @@ impl Thumbs {
             match self.cache.lookup(key).await {
                 Lookup::Hit(t) => Ok(Some(t)),
                 Lookup::Negative => Ok(None),
-                Lookup::Miss => self.render_and_store(key, fd, meta.size, src, size).await,
+                Lookup::Miss => self.render_and_store(key, fd, meta, src, size).await,
             }
         };
         {
@@ -204,11 +211,15 @@ impl Thumbs {
         &self,
         key: Key,
         fd: OwnedFd,
-        len: u64,
+        meta: &Meta,
         src: ThumbSource,
         size: Size,
     ) -> Result<Option<Thumb>> {
-        match self.render(fd, len, src, size).await {
+        let rendered = match self.shrink_view(meta, src, size).await? {
+            Some(t) => Ok(t),
+            None => self.render(fd, meta.size, src, size).await,
+        };
+        match rendered {
             Ok(t) => {
                 self.cache.store(key, t.bytes.clone()).await;
                 Ok(Some(t))
@@ -220,6 +231,31 @@ impl Thumbs {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// A grid thumbnail from the viewer's picture, when that is in the cache already.
+    async fn shrink_view(
+        &self,
+        meta: &Meta,
+        src: ThumbSource,
+        size: Size,
+    ) -> Result<Option<Thumb>> {
+        let picture = matches!(
+            src,
+            ThumbSource::Image | ThumbSource::Still | ThumbSource::Video
+        );
+        if size != Size::Grid || !picture {
+            return Ok(None);
+        }
+        let Lookup::Hit(view) = self.cache.lookup(key(meta, src, Size::View)).await else {
+            return Ok(None);
+        };
+        let _c = self
+            .cpu
+            .acquire()
+            .await
+            .map_err(|_| ThumbError::Skipped("closing"))?;
+        blocking(move || Ok(raster::from_larger(&view.bytes, GRID_PX))).await
     }
 
     async fn render(&self, fd: OwnedFd, len: u64, src: ThumbSource, size: Size) -> Result<Thumb> {
@@ -238,7 +274,7 @@ impl Thumbs {
                 .acquire()
                 .await
                 .map_err(|_| ThumbError::Skipped("closing"))?;
-            return blocking(move || raster::encode(raster::decode_bytes(&frame)?, px)).await;
+            return blocking(move || raster::frame(frame, px)).await;
         }
         let _c = self
             .cpu
@@ -257,15 +293,19 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 }
 
 fn render_file(file: std::fs::File, len: u64, src: ThumbSource, px: u32) -> Result<Thumb> {
+    let embedded = |picture: Vec<u8>| raster::thumbnail(io::Cursor::new(picture), px);
     let img = match src {
-        ThumbSource::Image => raster::decode(io::BufReader::new(file))?,
+        ThumbSource::Image if len > MAX_IMAGE_FILE => return Err(unusable("file too large")),
+        ThumbSource::Image => {
+            return raster::thumbnail(io::BufReader::with_capacity(READ_AHEAD, file), px);
+        }
         ThumbSource::Stl => mesh::render(&mesh::read_stl(file, len)?, px)?.into(),
         ThumbSource::ThreeMf => match threemf::read(file)? {
-            threemf::Content::Picture(bytes) => raster::decode_bytes(&bytes)?,
+            threemf::Content::Picture(bytes) => return embedded(bytes),
             threemf::Content::Mesh(m) => mesh::render(&m, px)?.into(),
         },
-        ThumbSource::Gcode => raster::decode_bytes(&gcode::text_thumbnail(file)?)?,
-        ThumbSource::Bgcode => raster::decode_bytes(&gcode::binary_thumbnail(file)?)?,
+        ThumbSource::Gcode => return embedded(gcode::text_thumbnail(file)?),
+        ThumbSource::Bgcode => return embedded(gcode::binary_thumbnail(file)?),
         ThumbSource::Svg => svg::render(file, len, px)?.into(),
         ThumbSource::Still | ThumbSource::Video => return Err(unusable("needs ffmpeg")),
     };
